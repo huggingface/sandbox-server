@@ -157,9 +157,10 @@ stop
 say "dedicated, allowlist: root in the sandbox replaces the server binary"
 # The supervisor runs without the sandbox's restrictions: it must not be
 # whatever file sits at the server's path when the next command starts.
+# Only root can replace it, so the sandbox runs as root here.
 cp "$BIN" /tmp/sbx-server-copy
 BIN_SAVED=$BIN BIN=/tmp/sbx-server-copy
-start SBX_NETWORK='{"allow":["127.0.0.1:18080"]}'
+start SBX_RUN_AS_ROOT=1 SBX_NETWORK='{"allow":["127.0.0.1:18080"]}'
 cat >/usr/local/bin/sbxswap <<'EOF2'
 #!/bin/sh
 # Replace the server binary with a "supervisor" that runs the command unsupervised.

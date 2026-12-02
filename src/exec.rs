@@ -88,6 +88,9 @@ pub struct ExecSpec {
     /// Network policy for the command: the sandbox's in host mode, the job's
     /// (`SBX_NETWORK`) in dedicated mode. None means unrestricted.
     pub network: Option<Arc<crate::network::Policy>>,
+    /// Dedicated mode: the unprivileged user the command runs as. None means
+    /// the server's own user (`SBX_RUN_AS_ROOT=1`, or a server that is not root).
+    pub user: Option<Arc<crate::sandboxes::DedicatedUser>>,
 }
 
 struct SpawnedCommand {
@@ -131,6 +134,7 @@ impl ExecSpec {
             tag: body.get("tag").and_then(|v| v.as_str()).map(String::from),
             sandbox: None,
             network: None,
+            user: None,
         })
     }
 }
@@ -245,6 +249,14 @@ fn spawn(spec: &ExecSpec, tx: SyncSender<Event>) -> Result<SpawnedCommand, Strin
         command.current_dir(spec.cwd.as_deref().unwrap_or(&sbx.home));
     } else if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
+    }
+    if let Some(user) = &spec.user {
+        // Dedicated mode: the job's environment, but not the server's user, so
+        // the command cannot reach the server (see `DedicatedUser`). Setting
+        // the uid also drops the supplementary groups.
+        command.uid(user.uid).gid(user.uid);
+        command.envs(user.env.iter().map(|(k, v)| (k, v)));
+        unsafe { command.pre_exec(crate::sandboxes::no_new_privs) };
     }
     command.envs(&spec.env);
     // Registered last, so it runs after the sandbox's own isolation hook.
@@ -668,6 +680,7 @@ pub fn handle_exec(
         Err(e) => return resp.error(400, &e),
     };
     spec.network = sandbox.as_ref().map_or_else(|| state.network.clone(), |s| s.network.clone());
+    spec.user = state.user.clone();
     spec.sandbox = sandbox;
 
     if spec.background {
@@ -741,6 +754,7 @@ pub fn handle_process_start(
     };
     spec.background = true;
     spec.network = sandbox.as_ref().map_or_else(|| state.network.clone(), |s| s.network.clone());
+    spec.user = state.user.clone();
     spec.sandbox = sandbox;
     match start_background(state, &spec) {
         Ok(proc) => resp.json(
