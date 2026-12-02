@@ -82,8 +82,9 @@ pub struct SandboxEntry {
     pub last_activity_ms: AtomicI64,
     /// Evict the sandbox after this many ms with no activity (0 = never).
     pub idle_timeout_ms: i64,
-    /// Network policy applied to every command it runs. None = unrestricted.
-    pub network: Option<Arc<crate::network::Policy>>,
+    /// Network policy applied to every command it runs, with the supervisor
+    /// that enforces an allowlist on this sandbox. None = unrestricted.
+    pub network: Option<Arc<crate::network::Network>>,
 }
 
 /// How a sandbox is confined.
@@ -332,6 +333,17 @@ impl SandboxRegistry {
         }
         // chown the .sbx/proxy chain so the sandbox uid can create sockets in it.
         chown_into_home(&home, Path::new(&proxy_dir), uid);
+        // With an allowlist, the sandbox gets its own supervisor now, for as
+        // long as it exists. A sandbox whose policy cannot be enforced is not
+        // created.
+        let network = match network.map(|policy| crate::network::Network::new(policy, Some(uid), self.capacity)) {
+            Some(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&home);
+                return Err(std::io::Error::other(e));
+            }
+            Some(Ok(network)) => Some(Arc::new(network)),
+            None => None,
+        };
         // Fail closed. A sandbox whose ruleset could not be built is not the
         // thing the caller asked for, so refuse to hand one out unless the
         // operator explicitly accepted uid-only isolation at startup.
@@ -403,6 +415,12 @@ impl SandboxRegistry {
         *entry.deleted.lock().unwrap() = true;
         self.reserved.fetch_sub(1, Ordering::SeqCst); // free the capacity slot
         let converged = kill_uid(entry.uid);
+        // Its processes are gone, so is its network supervisor. Whatever
+        // survived the sweep is cut off from the network: nothing answers its
+        // socket calls any more.
+        if let Some(network) = &entry.network {
+            network.shutdown();
+        }
         let removed = std::fs::remove_dir_all(&entry.home);
         if !converged {
             eprintln!("sbx-server: sandbox {id} still has live processes after the kill sweep");
@@ -516,8 +534,8 @@ fn pids_of_uid(uid: u32) -> Vec<i32> {
 }
 
 /// How a network policy is reported back: the value the client sent, or null.
-pub fn network_spec(policy: &Option<Arc<crate::network::Policy>>) -> serde_json::Value {
-    policy.as_ref().map_or(serde_json::Value::Null, |p| p.spec.clone())
+pub fn network_spec(network: &Option<Arc<crate::network::Network>>) -> serde_json::Value {
+    network.as_ref().map_or(serde_json::Value::Null, |n| n.policy.spec.clone())
 }
 
 /// Applied to the child between fork and exec (see exec::spawn).

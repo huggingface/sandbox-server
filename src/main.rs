@@ -82,7 +82,7 @@ pub struct State {
     /// the whole-job activity watchdog.
     pub host_mode: bool,
     /// Dedicated mode: the network policy every command runs under (`SBX_NETWORK`).
-    pub network: Option<Arc<network::Policy>>,
+    pub network: Option<Arc<network::Network>>,
 }
 
 /// Constant-time string comparison.
@@ -427,11 +427,6 @@ fn env_number<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 fn main() {
-    // `sbx-server --net-supervise ...`: the connect supervisor of one command
-    // under a network allowlist, started by the server itself (see network.rs).
-    if let Some(code) = network::supervisor_main() {
-        std::process::exit(code);
-    }
     let port: u16 = env_number("SBX_PORT", 8000);
     let token = std::env::var("SBX_TOKEN").ok().filter(|t| !t.is_empty());
     // Don't leak the token to child processes.
@@ -496,15 +491,15 @@ fn main() {
                 std::process::exit(1);
             }
             let value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
-            let policy = network::Policy::parse(&value).and_then(|policy| {
+            let network = network::Policy::parse(&value).and_then(|policy| {
                 landlock::connect_ruleset().map_err(|e| format!("cannot restrict the network: {e}"))?;
-                Ok(policy)
+                policy.pin_hostnames();
+                // With an allowlist, this starts the supervisor of the job's
+                // one sandbox. Commands run as the server's user: no uid to take.
+                network::Network::new(Arc::new(policy), None, 1)
             });
-            match policy {
-                Ok(policy) => {
-                    policy.pin_hostnames();
-                    Some(Arc::new(policy))
-                }
+            match network {
+                Ok(network) => Some(Arc::new(network)),
                 Err(e) => {
                     eprintln!("sbx-server: SBX_NETWORK: {e}");
                     std::process::exit(1);

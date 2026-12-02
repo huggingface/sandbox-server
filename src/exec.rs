@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
@@ -87,7 +86,7 @@ pub struct ExecSpec {
     pub sandbox: Option<Arc<crate::sandboxes::SandboxEntry>>,
     /// Network policy for the command: the sandbox's in host mode, the job's
     /// (`SBX_NETWORK`) in dedicated mode. None means unrestricted.
-    pub network: Option<Arc<crate::network::Policy>>,
+    pub network: Option<Arc<crate::network::Network>>,
 }
 
 struct SpawnedCommand {
@@ -207,33 +206,21 @@ fn spawn(spec: &ExecSpec, tx: SyncSender<Event>) -> Result<SpawnedCommand, Strin
     if deleted.as_ref().is_some_and(|guard| **guard) {
         return Err("sandbox has been deleted".to_string());
     }
-    // An allowlist needs a connect supervisor between the server and the
-    // command: the server runs itself again as the command's parent, inside
-    // the sandbox (see the network module). `"none"` needs no supervisor.
-    let supervised = spec.network.as_ref().filter(|policy| policy.needs_supervisor());
-    // The supervisor reports its setup on this pipe, so a command it cannot
-    // start fails like any other spawn error rather than with an exit code.
-    let status_pipe = supervised.map(|_| crate::network::status_pipe()).transpose()?;
-    let mut command = match supervised {
-        Some(policy) => {
-            let mut command = Command::new(crate::network::SUPERVISOR_EXE);
-            let status_fd = status_pipe.as_ref().map(|(_, write)| write.as_raw_fd()).unwrap_or(-1);
-            command.arg(crate::network::SUPERVISOR_FLAG).arg(policy.resolved_allowlist());
-            command.arg(status_fd.to_string()).arg("--");
-            command.args(&spec.argv);
-            command
-        }
-        None => {
-            let mut command = Command::new(&spec.argv[0]);
-            command.args(&spec.argv[1..]);
-            command
-        }
-    };
+    let mut command = Command::new(&spec.argv[0]);
     command
+        .args(&spec.argv[1..])
         .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // Registered first, so it runs before the sandbox's own isolation hook.
+    // With an allowlist it opens one descriptor (the command's seccomp
+    // listener) in a table that is still a copy of the server's, which can
+    // hold more than the sandbox's limits let a command open.
+    let network = spec.network.as_ref().map(|network| network.prepare()).transpose()?;
+    if let Some(network) = &network {
+        unsafe { command.pre_exec(network.hook()) };
+    }
     if let Some(sbx) = &spec.sandbox {
         // The host env may hold job secrets that must not leak into sandboxes.
         command.env_clear();
@@ -247,15 +234,6 @@ fn spawn(spec: &ExecSpec, tx: SyncSender<Event>) -> Result<SpawnedCommand, Strin
         command.current_dir(cwd);
     }
     command.envs(&spec.env);
-    // Registered last, so it runs after the sandbox's own isolation hook.
-    // With a supervisor, the supervisor applies it to the command instead.
-    if let Some(policy) = spec.network.as_ref().filter(|_| supervised.is_none()) {
-        let network = crate::network::Prepared::new(policy)?;
-        unsafe { command.pre_exec(network.hook()) };
-    }
-    if let Some((_, write)) = &status_pipe {
-        unsafe { command.pre_exec(crate::network::inherit_fd(write.as_raw_fd())) };
-    }
     // The orphan reaper shares this lock: even an instantly exiting child is
     // registered before it can be mistaken for an orphan.
     let mut owned = OWNED_PIDS.lock().unwrap();
@@ -263,14 +241,14 @@ fn spawn(spec: &ExecSpec, tx: SyncSender<Event>) -> Result<SpawnedCommand, Strin
     owned.get_or_insert_with(Default::default).insert(child.id());
     let handle = Arc::new(ProcHandle::open(child.id()));
     drop(owned);
-    if let Some((read, write)) = status_pipe {
-        drop(write);
-        if let Err(e) = crate::network::await_supervisor(read) {
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.wait();
-            untrack_owned(child.id());
-            return Err(e);
-        }
+    // With an allowlist, the sandbox's supervisor now answers the command's
+    // socket calls (see the network module), and those of whatever outlives
+    // it. A command nobody answers for is not left running.
+    if let Some(Err(e)) = network.map(|network| network.attach()) {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        untrack_owned(child.id());
+        return Err(e);
     }
 
     // Optional one-shot stdin payload: write it then drop the pipe (-> EOF).
