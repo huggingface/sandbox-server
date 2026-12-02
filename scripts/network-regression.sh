@@ -53,6 +53,11 @@ try:
         for _ in range(8):
             threading.Thread(target=lambda: socket.create_connection((sys.argv[2], int(sys.argv[3]))), daemon=True).start()
         threading.Event().wait()
+    elif kind == "srcroute":  # loose source route via another host (IPv4 LSRR)
+        socket.socket().setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, bytes([131, 7, 4, 10, 0, 2, 2, 0]))
+    elif kind == "rthdr":  # IPv6 segment routing header via another host
+        srh = bytes([0, 2, 4, 0, 0, 0, 0, 0]) + socket.inet_pton(socket.AF_INET6, "fd00::2")
+        socket.socket(socket.AF_INET6).setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RTHDR, srh)
     elif kind == "udp":
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("1.1.1.1", 53))
     elif kind == "raw":
@@ -136,6 +141,9 @@ expect "another port is refused" "err EACCES" "$(probe /v1 $TOKEN tcp 127.0.0.1 
 expect "an allowed hostname resolves and connects" "ok" "$(probe /v1 $TOKEN http https://huggingface.co/api/models?limit=1)"
 expect "any other host is refused" "err*" "$(probe /v1 $TOKEN http https://example.com)"
 expect "udp stays refused" "err EACCES" "$(probe /v1 $TOKEN udp)"
+expect "an IPv4 source route is refused, even to root" "err EPERM" "$(probe /v1 $TOKEN srcroute)"
+expect "an IPv6 routing header is refused, even to root" "err EPERM" "$(probe /v1 $TOKEN rthdr)"
+expect "the allowed service is still reachable" "ok" "$(probe /v1 $TOKEN tcp 127.0.0.1 18080)"
 expect "epoll registered before connect() sees it complete" "ok" "$(probe /v1 $TOKEN epoll 127.0.0.1 18080)"
 expect "dup'd descriptors share the connection, EISCONN works" "ok" "$(probe /v1 $TOKEN dup 127.0.0.1 18080)"
 threads() { sed -n 's/^Threads:[[:space:]]*//p' "/proc/$server/status"; }
@@ -197,6 +205,8 @@ expect "allowlisted sandbox reaches its service" "ok" \
     "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" tcp 127.0.0.1 18080)"
 expect "allowlisted sandbox is refused elsewhere" "err EACCES" \
     "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" tcp 127.0.0.1 18081)"
+expect "allowlisted sandbox: an IPv6 routing header is refused" "err EPERM" \
+    "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" rthdr)"
 expect "allowlisted sandbox: a missing program is a spawn error" \
     "*failed to spawn '/no/such/program': No such file or directory*400" \
     "$(missing /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")")"
