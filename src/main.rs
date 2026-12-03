@@ -85,7 +85,7 @@ pub struct State {
     pub network: Option<Arc<network::Policy>>,
     /// Dedicated mode: the unprivileged user that commands and the file routes
     /// act as. None when they act as the server's own user: host mode (each
-    /// sandbox has its uid), `SBX_RUN_AS_ROOT=1`, or a server that is not root.
+    /// sandbox has its uid) or a server that is not root.
     pub user: Option<Arc<sandboxes::DedicatedUser>>,
 }
 
@@ -173,7 +173,7 @@ fn authorize(state: &State, provided: Option<&str>, segments: &[&str]) -> Option
 /// The two surfaces are mutually exclusive. The dedicated routes (`/v1/exec`,
 /// `/v1/files/*`, `/v1/processes`, `/v1/proxy`) operate without a `SandboxEntry`,
 /// so they run unconfined, in the host's environment, as the job's one user
-/// (root with `SBX_RUN_AS_ROOT=1`). In host mode that is a shell on the host for
+/// In host mode that is a shell on the host for
 /// anyone holding the host token, which is not the capability a pooled sandbox
 /// is supposed to confer. Conversely `/v1/sandboxes*` has no meaning when the
 /// job *is* the sandbox. `/health` is handled before this check and stays
@@ -527,18 +527,8 @@ fn main() {
     };
     // Dedicated mode: commands and the file routes act as an unprivileged
     // user, not as the server's, so nothing in the sandbox can signal the
-    // server, change its limits or read its token (see `DedicatedUser`). Fail
-    // closed: running them as root has to be asked for by name. An env var and
-    // not an argv flag, because the job's creator is who it is for: they chose
-    // the image and its env, and it only gives their own commands root back.
-    let run_as_root = match std::env::var("SBX_RUN_AS_ROOT").as_deref() {
-        Err(_) | Ok("" | "0") => false,
-        Ok("1") => true,
-        Ok(other) => {
-            eprintln!("sbx-server: SBX_RUN_AS_ROOT={other:?} must be 0 or 1");
-            std::process::exit(1);
-        }
-    };
+    // server, change its limits or read its token (see `DedicatedUser`). There
+    // is no way back to root: if the user can't be set up, fail closed.
     let server_uid = unsafe { libc::geteuid() };
     let user = if host_mode {
         None // each pooled sandbox has its own uid
@@ -547,9 +537,6 @@ fn main() {
             "sbx-server: not root: commands run as the server's own user (uid {server_uid}) and can interfere with it"
         );
         None
-    } else if run_as_root {
-        eprintln!("sbx-server: WARNING commands run as root (SBX_RUN_AS_ROOT=1) and can interfere with the server");
-        None
     } else {
         match sandboxes::DedicatedUser::create() {
             Ok(user) => {
@@ -557,20 +544,17 @@ fn main() {
                 Some(Arc::new(user))
             }
             Err(e) => {
-                eprintln!(
-                    "sbx-server: cannot run commands as an unprivileged user: {e}. Set SBX_RUN_AS_ROOT=1 to \
-                     run them as root, where they can interfere with the server."
-                );
+                eprintln!("sbx-server: cannot run commands as an unprivileged user: {e}");
                 std::process::exit(1);
             }
         }
     };
     // Sandboxed code must not be able to act through the server, which keeps
     // its network: not by ptrace, not through /proc/<pid>/mem, and not by
-    // reading the token from /proc/<pid>/environ. With `SBX_RUN_AS_ROOT=1`
-    // dedicated commands run as root too, so the uid alone does not stop them;
-    // a non-dumpable process can only be inspected with CAP_SYS_PTRACE, which
-    // Jobs do not grant.
+    // reading the token from /proc/<pid>/environ. Dedicated commands run as
+    // another uid; a server that is not root shares its uid with them, so it is
+    // also non-dumpable: such a process can only be inspected with
+    // CAP_SYS_PTRACE, which Jobs do not grant.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
 
     // Orphaned grandchildren re-parent to us (we are typically PID 1 in the

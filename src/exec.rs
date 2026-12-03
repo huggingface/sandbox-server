@@ -89,7 +89,7 @@ pub struct ExecSpec {
     /// (`SBX_NETWORK`) in dedicated mode. None means unrestricted.
     pub network: Option<Arc<crate::network::Policy>>,
     /// Dedicated mode: the unprivileged user the command runs as. None means
-    /// the server's own user (`SBX_RUN_AS_ROOT=1`, or a server that is not root).
+    /// the server's own user (host mode, or a server that is not root).
     pub user: Option<Arc<crate::sandboxes::DedicatedUser>>,
 }
 

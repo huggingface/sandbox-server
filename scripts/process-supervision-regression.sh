@@ -127,22 +127,6 @@ curl -s -H "$S" -X DELETE "$U/v1/processes/$id" | grep -q '"killed":true' && sle
     pass "DELETE /v1/processes/{id} killed it" || fail "the background process survived its delete"
 stop
 
-say "SBX_RUN_AS_ROOT=1 gives commands root back, and only 0 or 1 are accepted"
-SBX_PORT=$PORT SBX_TOKEN=$SECRET SBX_RUN_AS_ROOT=1 "$BIN" >/tmp/log 2>&1 &
-server=$!
-sleep 1
-case "$(run 'echo uid=$(id -u)')" in
-    *uid=0*) pass "commands run as root" ;;
-    *) fail "SBX_RUN_AS_ROOT=1 did not run as root" ;;
-esac
-curl -s -H "$S" "$U/health" | grep -q '"user":null' && pass "/health reports no user" || fail "/health with SBX_RUN_AS_ROOT=1"
-stop
-if SBX_PORT=$PORT SBX_TOKEN=$SECRET SBX_RUN_AS_ROOT=yes timeout 5 "$BIN" >/tmp/log 2>&1; then
-    fail "SBX_RUN_AS_ROOT=yes was accepted"
-else
-    grep -q 'must be 0 or 1' /tmp/log && pass "SBX_RUN_AS_ROOT=yes is refused" || fail "SBX_RUN_AS_ROOT=yes: $(cat /tmp/log)"
-fi
-
 say "a long foreground command is not killed by the idle watchdog"
 # The command runs for 12s with a 3s idle timeout and no other traffic. Before
 # activity accounting, the watchdog shut the job down mid-command.

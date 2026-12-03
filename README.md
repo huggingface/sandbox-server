@@ -91,7 +91,6 @@ the home, and it assigns ownership through the resulting descriptor rather than 
 | `SBX_CAPACITY` | `64` | host mode: max concurrent sandboxes. Refuses to start if unparseable (it used to fall back to unlimited) |
 | `SBX_MAX_CONNECTIONS` | `512` | max concurrent connections; past it the server answers 503 without spawning a worker |
 | `SBX_NETWORK` | unset | dedicated mode: network policy for every command, `none` or `{"allow": [...]}` (see [Network policies](#network-policies)). The server refuses to start if it cannot parse or enforce it. Host mode takes `network` per sandbox instead |
-| `SBX_RUN_AS_ROOT` | `0` | dedicated mode: `1` runs commands and file operations as root, the server's user, as before (`apt-get`, `sudo`, root-owned image files). They can then take the server down. The server refuses to start if it is neither `0` nor `1` |
 | `SBX_MIN_LANDLOCK_ABI` | `6` | host mode: minimum Landlock ABI to start with. 4 adds TCP-bind denial, 6 adds abstract-socket scoping — both are part of the documented model, so the default requires them. Lower it to accept a reduced set (`/health` reports what is in force) |
 
 ## Network policies
@@ -130,8 +129,7 @@ Limits:
 ## Security model
 
 The dedicated routes (`/v1/exec`, `/v1/files/*`, `/v1/processes`, `/v1/proxy`) act
-unconfined, in the host's environment, as the job's one sandbox user (root with
-`SBX_RUN_AS_ROOT=1`) — so they exist **only** in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
+unconfined, in the host's environment, as the job's one sandbox user — so they exist **only** in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
 whose exec handlers drop to the sandbox uid and apply Landlock. File and proxy handlers
 remain privileged and use descriptor-relative paths. The two surfaces are
 mutually exclusive; the wrong one for the current mode answers 404.
@@ -167,7 +165,7 @@ domain and no rlimits: the boundary with the outside is still the VM.
 What changes for workloads: `pip install` falls back to a `--user` install (or use a venv);
 writing to root-owned paths (`/usr`, `/opt`, `/root`, an image's root-owned `WORKDIR`, a volume
 not writable by others) fails, and so do `apt-get install`, `sudo` and ports below 1024 where
-the kernel keeps them privileged. Set `SBX_RUN_AS_ROOT=1` to get root back. A server that does
+the kernel keeps them privileged. There is no opt-out. A server that does
 not run as root runs commands as its own user, as before. The server refuses to start, rather
 than run commands as root, if it lacks `CAP_SETUID`, `CAP_SETGID` or `CAP_KILL` (the Docker
 default has them) or cannot create the home.
