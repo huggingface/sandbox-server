@@ -13,7 +13,9 @@ injects it at job startup and talks to it through the Jobs proxy
 The same binary serves both:
 
 - **Dedicated mode** — one job *is* one sandbox. Operations hit `/v1/exec`, `/v1/processes`,
-  `/v1/files/*` directly. Full VM isolation; used for GPU / untrusted workloads.
+  `/v1/files/*` directly. Full VM isolation; used for GPU / untrusted workloads. Commands and
+  file operations run as an unprivileged user, not as the server's root (see
+  [Dedicated mode user](#dedicated-mode-user)).
 - **Host mode** — one job hosts *many* lightweight sandboxes (`huggingface_hub.SandboxPool`).
   A sandbox is a dedicated uid + a private `0700` home + a per-sandbox **Landlock LSM**
   ruleset, created server-side in ~1ms. Operations are scoped under `/v1/sandboxes/{id}/*`
@@ -43,7 +45,7 @@ ABI-6 abstract-socket scoping).
 
 ```
 GET  /health   no auth → {"status","protocol"}   with a valid token → adds version,
-                       uptime_ms, sandboxes, mode, auth, landlock{abi,features}, network
+                       uptime_ms, sandboxes, mode, auth, landlock{abi,features}, network, user
 POST /v1/exec        {cmd, shell?, env?, cwd?, timeout?, stdin?, background?, tag?}
                      foreground → NDJSON stream: start / stdout / stderr / ping / exit
                      background → {"id", "pid", "tag"}
@@ -126,9 +128,8 @@ Limits:
 
 ## Security model
 
-The dedicated routes (`/v1/exec`, `/v1/files/*`, `/v1/processes`, `/v1/proxy`) act with the
-server's own privileges — root, unconfined, in the host's environment — so they exist **only**
-in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
+The dedicated routes (`/v1/exec`, `/v1/files/*`, `/v1/processes`, `/v1/proxy`) act
+unconfined, in the host's environment, as the job's one sandbox user — so they exist **only** in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
 whose exec handlers drop to the sandbox uid and apply Landlock. File and proxy handlers
 remain privileged and use descriptor-relative paths. The two surfaces are
 mutually exclusive; the wrong one for the current mode answers 404.
@@ -141,6 +142,33 @@ Two layers when running on HF Jobs:
    reconnection is stateless and the HF token itself never enters the sandbox.
 
 In dedicated mode the job *is* the sandbox, so `SBX_TOKEN` is already scoped to it.
+
+### Dedicated mode user
+
+The server runs as root, and commands used to as well. Root in a container can still take the
+server down: lower its limits (`prlimit`), signal it, change its OOM score. So in dedicated
+mode, commands run as a user of their own, picked like a pooled sandbox's (uid ≥ 20000, gid the
+same, no supplementary group, no capability, `NO_NEW_PRIVS`). They can't signal, trace,
+re-limit or renice the server, nor read its memory, descriptors or `/proc/<pid>/environ` (where
+the token stays). Unlike a pooled sandbox, they keep the job's environment, with no Landlock
+domain and no rlimits: the boundary with the outside is still the VM.
+
+- `HOME` is `/sbx/home` (`0700`, owned by that user), with `~/.local/bin` first on `PATH`;
+  `USER` and `LOGNAME` are `sandbox`. No passwd entry names the uid (`whoami` fails).
+- Commands start in the image's `WORKDIR`, like `docker run --user`, unless it is `/` or a
+  directory the user can't enter: then in `HOME`. Relative file API paths resolve from there.
+- The file API acts as that user too (its threads take the user's filesystem ids): files it
+  creates belong to the user, and it can't read or write what the user can't, also through a
+  symlink the sandbox planted.
+- Authenticated `/health` reports `user: {uid, home}`, or `null` when commands run as the server's user.
+
+What changes for workloads: `pip install` falls back to a `--user` install (or use a venv);
+writing to root-owned paths (`/usr`, `/opt`, `/root`, an image's root-owned `WORKDIR`, a volume
+not writable by others) fails, and so do `apt-get install`, `sudo` and ports below 1024 where
+the kernel keeps them privileged. There is no opt-out. A server that does
+not run as root runs commands as its own user, as before. The server refuses to start, rather
+than run commands as root, if it lacks `CAP_SETUID`, `CAP_SETGID` or `CAP_KILL` (the Docker
+default has them) or cannot create the home.
 
 In host mode there are two kinds of credential:
 

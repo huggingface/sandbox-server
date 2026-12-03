@@ -83,6 +83,10 @@ pub struct State {
     pub host_mode: bool,
     /// Dedicated mode: the network policy every command runs under (`SBX_NETWORK`).
     pub network: Option<Arc<network::Policy>>,
+    /// Dedicated mode: the unprivileged user that commands and the file routes
+    /// act as. None when they act as the server's own user: host mode (each
+    /// sandbox has its uid) or a server that is not root.
+    pub user: Option<Arc<sandboxes::DedicatedUser>>,
 }
 
 /// Constant-time string comparison.
@@ -168,11 +172,11 @@ fn authorize(state: &State, provided: Option<&str>, segments: &[&str]) -> Option
 ///
 /// The two surfaces are mutually exclusive. The dedicated routes (`/v1/exec`,
 /// `/v1/files/*`, `/v1/processes`, `/v1/proxy`) operate without a `SandboxEntry`,
-/// so they run with the server's own privileges — as root, unconfined, in the
-/// host's environment. In host mode that is a root shell for anyone holding the
-/// host token, which is not the capability a pooled sandbox is supposed to
-/// confer. Conversely `/v1/sandboxes*` has no meaning when the job *is* the
-/// sandbox. `/health` is handled before this check and stays available in both.
+/// so they run unconfined, in the host's environment, as the job's one user.
+/// In host mode that is a shell on the host for anyone holding the host token,
+/// which is not the capability a pooled sandbox is supposed to confer.
+/// Conversely `/v1/sandboxes*` has no meaning when the job *is* the sandbox.
+/// `/health` is handled before this check and stays available in both.
 fn route_mode_allowed(host_mode: bool, segments: &[&str]) -> bool {
     let host_scoped = matches!(segments, ["v1", "sandboxes", ..]);
     host_mode == host_scoped
@@ -211,6 +215,9 @@ fn authenticated_health(state: &State) -> serde_json::Value {
         },
         // Dedicated mode's network policy (pooled sandboxes report theirs individually).
         "network": sandboxes::network_spec(&state.network),
+        // Dedicated mode's unprivileged user. Null when commands run as the
+        // server's own user; absent from older servers, which run them as root.
+        "user": state.user.as_ref().map(|user| serde_json::json!({"uid": user.uid, "home": user.home})),
     })
 }
 
@@ -360,6 +367,11 @@ impl Drop for ConnectionSlot {
 }
 
 fn handle_connection(state: Arc<State>, stream: TcpStream) {
+    // Dedicated mode: nothing a request asks for is done on files as root.
+    if let Some(Err(e)) = state.user.as_ref().map(|user| user.take_fs_ids()) {
+        eprintln!("sbx-server: dropping a connection: {e}");
+        return;
+    }
     let _ = stream.set_nodelay(true);
     // Deadlines are strict before the request is understood and generous after:
     // an unauthenticated caller must not be able to hold a thread indefinitely,
@@ -512,11 +524,36 @@ fn main() {
             }
         }
     };
+    // Dedicated mode: commands and the file routes act as an unprivileged
+    // user, not as the server's, so nothing in the sandbox can signal the
+    // server, change its limits or read its token (see `DedicatedUser`). There
+    // is no way back to root: if the user can't be set up, fail closed.
+    let server_uid = unsafe { libc::geteuid() };
+    let user = if host_mode {
+        None // each pooled sandbox has its own uid
+    } else if server_uid != 0 {
+        eprintln!(
+            "sbx-server: not root: commands run as the server's own user (uid {server_uid}) and can interfere with it"
+        );
+        None
+    } else {
+        match sandboxes::DedicatedUser::create() {
+            Ok(user) => {
+                eprintln!("sbx-server: commands run as uid {} (home {})", user.uid, user.home);
+                Some(Arc::new(user))
+            }
+            Err(e) => {
+                eprintln!("sbx-server: cannot run commands as an unprivileged user: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
     // Sandboxed code must not be able to act through the server, which keeps
     // its network: not by ptrace, not through /proc/<pid>/mem, and not by
     // reading the token from /proc/<pid>/environ. Dedicated commands run as
-    // root too, so the uid alone does not stop them; a non-dumpable process
-    // can only be inspected with CAP_SYS_PTRACE, which Jobs do not grant.
+    // another uid; a server that is not root shares its uid with them, so it is
+    // also non-dumpable: such a process can only be inspected with
+    // CAP_SYS_PTRACE, which Jobs do not grant.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
 
     // Orphaned grandchildren re-parent to us (we are typically PID 1 in the
@@ -531,6 +568,7 @@ fn main() {
         sandboxes: sandboxes::SandboxRegistry::new(capacity, allow_unconfined),
         host_mode,
         network,
+        user,
     });
 
     // Idle watchdog: stop billing for an abandoned sandbox/host before the job timeout.
@@ -653,6 +691,7 @@ mod tests {
             sandboxes: sandboxes::SandboxRegistry::new(4, true),
             host_mode: true,
             network: None,
+            user: None,
         }
     }
 

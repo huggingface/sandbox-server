@@ -55,6 +55,80 @@ case "$out" in
 esac
 stop
 
+say "dedicated commands run as an unprivileged user, out of reach of the server"
+# The token is long enough to be recognised in any output that leaks it.
+SECRET=sbx-regression-token-$$-do-not-leak
+# Started from `/`, an image without a WORKDIR: commands then start in their HOME.
+abs_bin=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+(cd / && SBX_PORT=$PORT SBX_TOKEN=$SECRET exec "$abs_bin") >/tmp/log 2>&1 &
+server=$!
+sleep 1
+S="X-Sandbox-Token: $SECRET"
+# Run a shell command, with SERVER set to the server's pid; prints its NDJSON events.
+run() {
+    python3 -c 'import json, sys; print(json.dumps({"cmd": sys.argv[1], "env": {"SERVER": sys.argv[2]}}))' "$1" "$server" |
+        curl -s -m 30 -H "$S" -X POST "$U/v1/exec" -d @-
+}
+out=$(run 'u=$(id -u); [ "$u" -ne 0 ] && [ "$(id -G)" = "$u" ] && [ "$(id -g)" = "$u" ] &&
+    grep -qx "CapEff:[[:space:]]*0*" /proc/self/status && grep -qx "NoNewPrivs:[[:space:]]*1" /proc/self/status &&
+    [ -w "$HOME" ] && [ "$(pwd)" = "$HOME" ] && echo "unprivileged $u"')
+case "$out" in
+    *'unprivileged '*) pass "uid not 0, no other group, no capability, NO_NEW_PRIVS, starts in a writable HOME" ;;
+    *) fail "command identity: $(printf '%s' "$out" | head -c 300)" ;;
+esac
+curl -s -H "$S" "$U/health" | grep -q '"user":{"home":"/sbx/home","uid":2' && pass "/health reports the user" ||
+    fail "/health: $(curl -s -H "$S" "$U/health" | head -c 300)"
+out=$(run 'for sig in KILL STOP TERM; do kill -$sig $SERVER && echo LEAK-$sig; done; echo done')
+sleep 1
+case "$out" in
+    *LEAK*) fail "signal: $(printf '%s' "$out" | head -c 300)" ;;
+    *done*) kill -0 "$server" 2>/dev/null && pass "it cannot signal the server" || fail "the server is gone" ;;
+    *) fail "signal: $(printf '%s' "$out" | head -c 300)" ;;
+esac
+out=$(run 'python3 -c "import resource, sys; resource.prlimit(int(sys.argv[1]), resource.RLIMIT_NOFILE, (0, 0))" $SERVER ||
+    echo refused')
+sleep 1
+case "$out" in
+    *refused*) curl -s -o /dev/null -f -H "$S" -X POST "$U/v1/exec" -d '{"cmd":"true"}' &&
+        pass "it cannot prlimit the server (which still runs commands)" || fail "the server stopped after a prlimit" ;;
+    *) fail "prlimit: $(printf '%s' "$out" | head -c 300)" ;;
+esac
+# Compared to its value before: a CI runner may start the server with a non-zero score.
+oom_before=$(cat "/proc/$server/oom_score_adj")
+out=$(run 'cat /proc/$SERVER/environ && echo LEAK-environ; ls /proc/$SERVER/fd && echo LEAK-fd
+    head -c1 /proc/$SERVER/mem && echo LEAK-mem; echo 1000 >/proc/$SERVER/oom_score_adj && echo LEAK-oom; echo done')
+case "$out" in
+    *"$SECRET"*|*LEAK*) fail "proc: $(printf '%s' "$out" | head -c 300)" ;;
+    *done*) [ "$(cat "/proc/$server/oom_score_adj")" = "$oom_before" ] && pass "it cannot read the server's environ, fds or memory, nor change its OOM score" ||
+        fail "oom_score_adj went from $oom_before to $(cat "/proc/$server/oom_score_adj")" ;;
+    *) fail "proc: $(printf '%s' "$out" | head -c 300)" ;;
+esac
+
+say "dedicated file routes act as the sandbox user"
+rm -rf /tmp/sbx-files && mkdir -m 1777 /tmp/sbx-files
+code=$(printf 'from the api\n' | curl -s -o /tmp/body -w '%{http_code}' -H "$S" -X PUT "$U/v1/files/write?path=/tmp/sbx-files/new/file.txt" --data-binary @-)
+out=$(run 'echo from the command >>/tmp/sbx-files/new/file.txt && touch /tmp/sbx-files/new/other && cat /tmp/sbx-files/new/file.txt')
+case "$code $out" in
+    *'from the api\nfrom the command'*) pass "a file and directory the API wrote are the command's to change" ;;
+    *) fail "files: $code $(cat /tmp/body) $(printf '%s' "$out" | head -c 300)" ;;
+esac
+echo root-only >/tmp/sbx-files/root-file && chmod 600 /tmp/sbx-files/root-file
+run 'ln -s /tmp/sbx-files/root-file /tmp/sbx-files/link' >/dev/null
+code=$(curl -s -o /tmp/body -w '%{http_code}' -H "$S" "$U/v1/files/read?path=/tmp/sbx-files/link")
+[ "$code" != 200 ] && pass "a planted symlink does not read a root-only file ($code)" || fail "read through a planted symlink: $(cat /tmp/body)"
+curl -s -o /dev/null -H "$S" -X PUT "$U/v1/files/write?path=/tmp/sbx-files/link" --data-binary 'overwritten'
+[ "$(cat /tmp/sbx-files/root-file)" = root-only ] && pass "nor writes to it" || fail "a planted symlink overwrote a root-only file"
+
+say "dedicated background processes can still be killed"
+curl -s -H "$S" -X POST "$U/v1/processes" -d '{"cmd":"sleep 300","tag":"victim"}' >/tmp/started
+id=$(sed 's/.*"id":"\([^"]*\)".*/\1/' /tmp/started)
+pid=$(sed 's/.*"pid":\([0-9]*\).*/\1/' /tmp/started)
+kill -0 "$pid" 2>/dev/null && [ "$(awk '/^Uid:/ {print $2}' "/proc/$pid/status")" != 0 ] ||
+    fail "the background process is not running as the sandbox user: $(cat /tmp/started)"
+curl -s -H "$S" -X DELETE "$U/v1/processes/$id" | grep -q '"killed":true' && sleep 1 && ! kill -0 "$pid" 2>/dev/null &&
+    pass "DELETE /v1/processes/{id} killed it" || fail "the background process survived its delete"
+stop
+
 say "a long foreground command is not killed by the idle watchdog"
 # The command runs for 12s with a 3s idle timeout and no other traffic. Before
 # activity accounting, the watchdog shut the job down mid-command.

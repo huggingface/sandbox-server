@@ -165,9 +165,11 @@ expect "a missing program is a spawn error, as without a policy" \
 grep -q 'huggingface.co' /etc/hosts && pass "hostname pinned in /etc/hosts" || fail "/etc/hosts not pinned"
 stop
 
-say "dedicated, allowlist: root in the sandbox replaces the server binary"
+say "dedicated, allowlist: the sandbox cannot replace the server binary"
 # The supervisor runs without the sandbox's restrictions: it must not be
 # whatever file sits at the server's path when the next command starts.
+# Commands run as an unprivileged user, so the attempt fails; the supervisor
+# is exec'd through /proc/self/exe anyway.
 cp "$BIN" /tmp/sbx-server-copy
 BIN_SAVED=$BIN BIN=/tmp/sbx-server-copy
 start SBX_NETWORK='{"allow":["127.0.0.1:18080"]}'
@@ -179,7 +181,7 @@ EOF2
 chmod 755 /usr/local/bin/sbxswap
 curl -s -m 30 -H "X-Sandbox-Token: $TOKEN" -X POST "$U/v1/exec" \
     -d '{"cmd":["/usr/local/bin/sbxswap","/tmp/sbx-server-copy"]}' >/dev/null
-head -c 9 /tmp/sbx-server-copy | grep -q '^#!/bin/sh' && pass "(the sandbox replaced the binary)" || fail "replacement did not happen"
+cmp -s "$BIN_SAVED" /tmp/sbx-server-copy && pass "the binary is unchanged" || fail "the sandbox replaced the server binary"
 expect "the next command is still supervised" "err EACCES" "$(probe /v1 $TOKEN tcp 127.0.0.1 18081)"
 stop
 BIN=$BIN_SAVED

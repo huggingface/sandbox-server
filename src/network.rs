@@ -668,10 +668,11 @@ impl Policy {
 }
 
 /// What the server runs as a connect supervisor: its own image, through the
-/// `/proc/self/exe` magic link rather than its path on disk. In dedicated mode
-/// the sandbox runs as root and can replace the file at that path, and the
-/// supervisor runs without the sandbox's restrictions: exec'ing the path would
-/// hand the next allowlisted command an unrestricted parent of its choosing.
+/// `/proc/self/exe` magic link rather than its path on disk. A sandbox that
+/// runs as the server's user (a server that is not root) can replace the file
+/// at that path, and the supervisor runs without the sandbox's restrictions:
+/// exec'ing the path would hand the next allowlisted command an unrestricted
+/// parent of its choosing.
 /// The link always resolves to the inode the server was started from.
 pub const SUPERVISOR_EXE: &str = "/proc/self/exe";
 

@@ -4,7 +4,10 @@
 //! Two resolution modes, because the two server modes have different tenants:
 //!
 //! - **Dedicated**: the job *is* the sandbox, so a path is an ordinary container
-//!   path and there is no second tenant to confine it from.
+//!   path and there is no second tenant to confine it from. The thread serving
+//!   the request acts on files as the sandbox's user, not as root (see
+//!   `DedicatedUser::take_fs_ids`): what it creates belongs to that user, and
+//!   a symlink the sandbox planted leads nowhere the sandbox could not go.
 //! - **Host**: the path is resolved beneath the sandbox's home directory
 //!   descriptor, one component at a time, never following a symlink — see
 //!   [`crate::fsutil`]. These handlers run as root, so following a symlink the
