@@ -870,11 +870,12 @@ impl Drop for Supervisor {
 /// Give the calling thread the sandbox's uid and gid as filesystem ids, so it
 /// may read the memory and the descriptor table of that sandbox's processes
 /// (and, without CAP_SYS_PTRACE, of no other sandbox: the fsuid change keeps it).
+/// The dedicated file routes use it too (`DedicatedUser::take_fs_ids`).
 ///
 /// Only the filesystem ids: with the server's real, effective and saved ids,
 /// the thread stays out of reach of the sandbox's signals and of its ptrace.
 /// The raw syscalls change the calling thread alone.
-fn take_fs_ids(uid: u32) -> std::io::Result<()> {
+pub fn take_fs_ids(uid: u32) -> std::io::Result<()> {
     let id = uid as libc::c_long;
     unsafe {
         libc::syscall(libc::SYS_setfsgid, id);

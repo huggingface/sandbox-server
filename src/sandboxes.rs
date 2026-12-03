@@ -685,23 +685,11 @@ impl DedicatedUser {
     /// thread stays out of reach of the sandbox's signals and of its ptrace,
     /// and can still drop to the user to start a command, and kill it.
     pub fn take_fs_ids(&self) -> std::io::Result<()> {
-        let id = self.uid as libc::c_long;
-        unsafe {
-            // Raw syscalls: they change the calling thread alone.
-            if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::syscall(libc::SYS_setfsgid, id);
-            libc::syscall(libc::SYS_setfsuid, id);
-            // Neither call reports an error: both return the previous id, so ask again.
-            if libc::syscall(libc::SYS_setfsgid, id) != id || libc::syscall(libc::SYS_setfsuid, id) != id {
-                return Err(std::io::Error::other(format!("cannot take the filesystem ids of uid {}", self.uid)));
-            }
-            // Changing them resets the process's dumpable flag to the system
-            // default (fs.suid_dumpable). The server is never dumpable (see main).
-            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        // A raw syscall: it changes the calling thread alone.
+        if unsafe { libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        Ok(())
+        crate::network::take_fs_ids(self.uid)
     }
 }
 
