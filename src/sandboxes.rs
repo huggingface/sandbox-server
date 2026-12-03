@@ -82,8 +82,9 @@ pub struct SandboxEntry {
     pub last_activity_ms: AtomicI64,
     /// Evict the sandbox after this many ms with no activity (0 = never).
     pub idle_timeout_ms: i64,
-    /// Network policy applied to every command it runs. None = unrestricted.
-    pub network: Option<Arc<crate::network::Policy>>,
+    /// Network policy applied to every command it runs, with the supervisor
+    /// that enforces an allowlist on this sandbox. None = unrestricted.
+    pub network: Option<Arc<crate::network::Network>>,
 }
 
 /// How a sandbox is confined.
@@ -332,6 +333,17 @@ impl SandboxRegistry {
         }
         // chown the .sbx/proxy chain so the sandbox uid can create sockets in it.
         chown_into_home(&home, Path::new(&proxy_dir), uid);
+        // With an allowlist, the sandbox gets its own supervisor now, for as
+        // long as it exists. A sandbox whose policy cannot be enforced is not
+        // created.
+        let network = match network.map(|policy| crate::network::Network::new(policy, Some(uid), self.capacity)) {
+            Some(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&home);
+                return Err(std::io::Error::other(e));
+            }
+            Some(Ok(network)) => Some(Arc::new(network)),
+            None => None,
+        };
         // Fail closed. A sandbox whose ruleset could not be built is not the
         // thing the caller asked for, so refuse to hand one out unless the
         // operator explicitly accepted uid-only isolation at startup.
@@ -403,6 +415,12 @@ impl SandboxRegistry {
         *entry.deleted.lock().unwrap() = true;
         self.reserved.fetch_sub(1, Ordering::SeqCst); // free the capacity slot
         let converged = kill_uid(entry.uid);
+        // Its processes are gone, so is its network supervisor. Whatever
+        // survived the sweep is cut off from the network: nothing answers its
+        // socket calls any more.
+        if let Some(network) = &entry.network {
+            network.shutdown();
+        }
         let removed = std::fs::remove_dir_all(&entry.home);
         if !converged {
             eprintln!("sbx-server: sandbox {id} still has live processes after the kill sweep");
@@ -516,8 +534,8 @@ fn pids_of_uid(uid: u32) -> Vec<i32> {
 }
 
 /// How a network policy is reported back: the value the client sent, or null.
-pub fn network_spec(policy: &Option<Arc<crate::network::Policy>>) -> serde_json::Value {
-    policy.as_ref().map_or(serde_json::Value::Null, |p| p.spec.clone())
+pub fn network_spec(network: &Option<Arc<crate::network::Network>>) -> serde_json::Value {
+    network.as_ref().map_or(serde_json::Value::Null, |n| n.policy.spec.clone())
 }
 
 /// Applied to the child between fork and exec (see exec::spawn).
@@ -644,11 +662,14 @@ impl DedicatedUser {
         // Commands start in the image's WORKDIR, as in a container started
         // with `--user`, and the file routes resolve relative paths from it.
         // Unless it is `/` (no WORKDIR: nowhere this user can write) or a
-        // directory this user cannot enter (`/root`): then in its home.
+        // directory this user cannot enter (`/root`, or one below it): then in
+        // its home. Checked by its absolute path, which needs every parent to
+        // be searchable too, as the user's own `cd` and `pwd`-relative lookups do.
+        let cwd = std::env::current_dir()?;
         let enterable = std::thread::scope(|s| {
-            s.spawn(|| user.take_fs_ids().is_ok() && std::fs::metadata(".").is_ok()).join().unwrap_or(false)
+            s.spawn(|| user.take_fs_ids().is_ok() && std::fs::metadata(&cwd).is_ok()).join().unwrap_or(false)
         });
-        if !enterable || std::env::current_dir()? == Path::new("/") {
+        if !enterable || cwd == Path::new("/") {
             std::env::set_current_dir(&user.home)?;
         }
         Ok(user)
@@ -667,23 +688,11 @@ impl DedicatedUser {
     /// thread stays out of reach of the sandbox's signals and of its ptrace,
     /// and can still drop to the user to start a command, and kill it.
     pub fn take_fs_ids(&self) -> std::io::Result<()> {
-        let id = self.uid as libc::c_long;
-        unsafe {
-            // Raw syscalls: they change the calling thread alone.
-            if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::syscall(libc::SYS_setfsgid, id);
-            libc::syscall(libc::SYS_setfsuid, id);
-            // Neither call reports an error: both return the previous id, so ask again.
-            if libc::syscall(libc::SYS_setfsgid, id) != id || libc::syscall(libc::SYS_setfsuid, id) != id {
-                return Err(std::io::Error::other(format!("cannot take the filesystem ids of uid {}", self.uid)));
-            }
-            // Changing them resets the process's dumpable flag to the system
-            // default (fs.suid_dumpable). The server is never dumpable (see main).
-            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        // A raw syscall: it changes the calling thread alone.
+        if unsafe { libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        Ok(())
+        crate::network::take_fs_ids(self.uid)
     }
 }
 

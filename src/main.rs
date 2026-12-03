@@ -82,7 +82,7 @@ pub struct State {
     /// the whole-job activity watchdog.
     pub host_mode: bool,
     /// Dedicated mode: the network policy every command runs under (`SBX_NETWORK`).
-    pub network: Option<Arc<network::Policy>>,
+    pub network: Option<Arc<network::Network>>,
     /// Dedicated mode: the unprivileged user that commands and the file routes
     /// act as. None when they act as the server's own user: host mode (each
     /// sandbox has its uid) or a server that is not root.
@@ -439,11 +439,6 @@ fn env_number<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 fn main() {
-    // `sbx-server --net-supervise ...`: the connect supervisor of one command
-    // under a network allowlist, started by the server itself (see network.rs).
-    if let Some(code) = network::supervisor_main() {
-        std::process::exit(code);
-    }
     let port: u16 = env_number("SBX_PORT", 8000);
     let token = std::env::var("SBX_TOKEN").ok().filter(|t| !t.is_empty());
     // Don't leak the token to child processes.
@@ -495,35 +490,6 @@ fn main() {
     // a kernel that cannot deliver them, rather than silently dropping them.
     let min_abi: i32 = env_number("SBX_MIN_LANDLOCK_ABI", landlock::FULL_ABI);
 
-    // Dedicated mode's network policy: `"none"` or `{"allow": [...]}` as JSON.
-    // Applied to every command, never to the server itself. A policy that does
-    // not parse, or that this kernel cannot enforce, stops the server: running
-    // the sandbox with its network would be the opposite of what was asked.
-    let network = match std::env::var("SBX_NETWORK") {
-        Err(_) => None,
-        Ok(raw) => {
-            std::env::remove_var("SBX_NETWORK");
-            if host_mode {
-                eprintln!("sbx-server: SBX_NETWORK is for dedicated mode; host mode takes `network` per sandbox");
-                std::process::exit(1);
-            }
-            let value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
-            let policy = network::Policy::parse(&value).and_then(|policy| {
-                landlock::connect_ruleset().map_err(|e| format!("cannot restrict the network: {e}"))?;
-                Ok(policy)
-            });
-            match policy {
-                Ok(policy) => {
-                    policy.pin_hostnames();
-                    Some(Arc::new(policy))
-                }
-                Err(e) => {
-                    eprintln!("sbx-server: SBX_NETWORK: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-    };
     // Dedicated mode: commands and the file routes act as an unprivileged
     // user, not as the server's, so nothing in the sandbox can signal the
     // server, change its limits or read its token (see `DedicatedUser`). There
@@ -545,6 +511,36 @@ fn main() {
             Err(e) => {
                 eprintln!("sbx-server: cannot run commands as an unprivileged user: {e}");
                 std::process::exit(1);
+            }
+        }
+    };
+    // Dedicated mode's network policy: `"none"` or `{"allow": [...]}` as JSON.
+    // Applied to every command, never to the server itself. A policy that does
+    // not parse, or that this kernel cannot enforce, stops the server: running
+    // the sandbox with its network would be the opposite of what was asked.
+    let network = match std::env::var("SBX_NETWORK") {
+        Err(_) => None,
+        Ok(raw) => {
+            std::env::remove_var("SBX_NETWORK");
+            if host_mode {
+                eprintln!("sbx-server: SBX_NETWORK is for dedicated mode; host mode takes `network` per sandbox");
+                std::process::exit(1);
+            }
+            let value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw));
+            let network = network::Policy::parse(&value).and_then(|policy| {
+                landlock::connect_ruleset().map_err(|e| format!("cannot restrict the network: {e}"))?;
+                policy.pin_hostnames();
+                // With an allowlist, this starts the supervisor of the job's
+                // one sandbox, with the uid its commands run as (None: the
+                // server's own, nothing to take).
+                network::Network::new(Arc::new(policy), user.as_ref().map(|user| user.uid), 1)
+            });
+            match network {
+                Ok(network) => Some(Arc::new(network)),
+                Err(e) => {
+                    eprintln!("sbx-server: SBX_NETWORK: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     };

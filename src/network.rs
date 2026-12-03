@@ -24,9 +24,10 @@
 //!   run in a dedicated sandbox.
 //!
 //! With `"none"`, that is all. With an allowlist, the seccomp filter sends the
-//! sandbox's IP `socket()`, `connect()` and `listen()` calls to a supervisor
-//! (`SECCOMP_RET_USER_NOTIF`): the server binary run again as the command's
-//! parent, inside the sandbox (see "Connect supervisor" below). The supervisor
+//! sandbox's IP `socket()`, `connect()` and `listen()` calls to the sandbox's
+//! supervisor (`SECCOMP_RET_USER_NOTIF`): threads of the server itself, one set
+//! per sandbox, that answer for every process of the sandbox for as long as
+//! the sandbox exists (see "Connect supervisor" below). The supervisor
 //! creates every IP socket the sandbox asks for and keeps a handle on it. On
 //! `connect()`, it reads the destination, checks it against the allowlist and
 //! connects its handle, which is the sandbox's own socket, to the address it
@@ -41,20 +42,18 @@
 //! Implemented with raw syscalls to stay a zero-dependency static binary.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::RawFd;
-use std::os::unix::process::CommandExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Most rules in one policy: allowlist entries as sent, and again once every
-/// hostname has expanded to all of its addresses. The resolved rules reach the
-/// supervisor as one argument, which must stay under the kernel's 128 KiB
-/// limit: a rule takes at most ~50 bytes, so 1024 of them fit with room to spare.
+/// hostname has expanded to all of its addresses. The supervisor checks every
+/// `connect()` of the sandbox against all of them, in the server.
 const MAX_RULES: usize = 1024;
 /// Largest `sockaddr` the supervisor reads from a sandbox (`sockaddr_storage`).
 const MAX_SOCKADDR: usize = 128;
@@ -147,9 +146,8 @@ impl Policy {
                 }
             }
         }
-        // Checked here, when the sandbox is created, rather than by the supervisor
-        // of every command, so a hostname that resolves to many addresses is a
-        // clear error now and not a sandbox whose commands all fail.
+        // Checked again once hostnames are resolved: a name that resolves to
+        // many addresses is a clear error now, when the sandbox is created.
         if rules.len() > MAX_RULES {
             return Err(format!(
                 "network.allow resolves to {} addresses, max {MAX_RULES}: use IP ranges, or fewer hostnames",
@@ -166,6 +164,12 @@ impl Policy {
             v4 => v4,
         };
         self.rules.iter().any(|rule| rule.matches(ip, port))
+    }
+
+    /// Whether the sandbox's socket calls go through a connect supervisor
+    /// (anything allowed at all).
+    pub fn needs_supervisor(&self) -> bool {
+        !self.rules.is_empty()
     }
 
     /// Pin the allowlisted hostnames in `/etc/hosts`, so the sandbox resolves
@@ -448,40 +452,104 @@ fn build_filter(supervised: bool) -> Vec<libc::sock_filter> {
 const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
 
+/// A policy as enforced on one sandbox: the policy and, with an allowlist, the
+/// supervisor that answers the socket calls of every process of that sandbox.
+///
+/// One per sandbox (one for the server in dedicated mode), never shared:
+/// sandboxes created with the same policy each get a supervisor of their own.
+pub struct Network {
+    pub policy: Arc<Policy>,
+    supervisor: Option<Supervisor>,
+    /// With a supervisor: the descriptor limit its commands start with (see `NOFILE_BEFORE`).
+    nofile: Option<libc::rlimit>,
+}
+
+impl Network {
+    /// Start enforcing `policy` on one sandbox. `uid` is the uid its commands
+    /// run as (the sandbox's in host mode, the `DedicatedUser`'s in dedicated
+    /// mode), None when they run as the server's own user.
+    /// `sandboxes` is how many sandboxes the server may hold (see `fd_share`).
+    pub fn new(policy: Arc<Policy>, uid: Option<u32>, sandboxes: usize) -> Result<Network, String> {
+        if !policy.needs_supervisor() {
+            return Ok(Network { policy, supervisor: None, nofile: None });
+        }
+        let max_fds = fd_share(sandboxes);
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if max_fds < LOW_FD_SHARE && !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "sbx-server: network: `ulimit -n` leaves each sandbox with an allowlist {max_fds} commands with a \
+                 running process and {max_fds} unconnected sockets at a time; raise the server's hard limit for more"
+            );
+        }
+        let mut network = Self::supervised(policy, uid, max_fds)?;
+        network.nofile = NOFILE_BEFORE.get().copied();
+        Ok(network)
+    }
+
+    /// A sandbox with a supervisor that may take `max_fds` of the server's descriptors.
+    fn supervised(policy: Arc<Policy>, uid: Option<u32>, max_fds: usize) -> Result<Network, String> {
+        let supervisor = Supervisor::start(Arc::clone(&policy), uid, max_fds)?;
+        Ok(Network { policy, supervisor: Some(supervisor), nofile: None })
+    }
+
+    /// What one command needs to run under the policy. Spawn the command with
+    /// `Prepared::hook`, then call `Prepared::attach`.
+    ///
+    /// With an allowlist, this takes the command's place in the supervisor
+    /// first: a command the supervisor has no room for is refused here, before
+    /// it runs anything.
+    pub fn prepare(&self) -> Result<Prepared, String> {
+        let landlock_fd = crate::landlock::connect_ruleset().map_err(|e| format!("cannot restrict network: {e}"))?;
+        let supervised = match &self.supervisor {
+            Some(supervisor) => {
+                let place = supervisor.shared.reserve()?;
+                let mut fds = [0; 2];
+                if unsafe {
+                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+                } != 0
+                {
+                    return Err(format!("socketpair: {}", std::io::Error::last_os_error()));
+                }
+                let (server_end, child_end) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+                Some((place, server_end, child_end))
+            }
+            None => None,
+        };
+        // One value decides both: a filter that notifies always has a listener.
+        Ok(Prepared { filter: build_filter(supervised.is_some()), landlock_fd, supervised, nofile: self.nofile })
+    }
+
+    /// Stop the supervisor, once the sandbox is deleted and its processes are
+    /// killed. A process that survived can no longer create or connect a
+    /// socket (ENOSYS): the kernel fails the calls nobody listens to.
+    pub fn shutdown(&self) {
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.shutdown();
+        }
+    }
+}
+
 /// Everything the exec child needs, prepared before `fork` (the child must not allocate).
 pub struct Prepared {
     filter: Vec<libc::sock_filter>,
     landlock_fd: RawFd,
-    /// Socket pair used to hand the seccomp listener from the child to the
-    /// server: (server end, child end). Only with an allowlist.
-    channel: Option<(OwnedFd, OwnedFd)>,
+    /// Only with an allowlist: the command's place in the sandbox's
+    /// supervisor, and the socket pair that hands it the command's seccomp
+    /// listener (server end, child end).
+    supervised: Option<(Reservation, OwnedFd, OwnedFd)>,
+    nofile: Option<libc::rlimit>,
 }
 
 impl Prepared {
-    pub fn new(policy: &Policy) -> Result<Prepared, String> {
-        let landlock_fd = crate::landlock::connect_ruleset().map_err(|e| format!("cannot restrict network: {e}"))?;
-        let channel = if policy.needs_supervisor() {
-            let mut fds = [0; 2];
-            if unsafe {
-                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
-            } != 0
-            {
-                return Err(format!("socketpair: {}", std::io::Error::last_os_error()));
-            }
-            Some(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-        } else {
-            None
-        };
-        Ok(Prepared { filter: build_filter(policy.needs_supervisor()), landlock_fd, channel })
-    }
-
     /// The pre-exec hook: confine the child, then (with an allowlist) send the
     /// seccomp listener to the server. Runs between fork and exec, so it only
-    /// makes syscalls on memory prepared beforehand.
+    /// makes syscalls on memory prepared beforehand. It must run before
+    /// anything lowers the child's descriptor limit (see `exec::spawn`).
     pub fn hook(&self) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
         let filter = self.filter.clone();
         let landlock_fd = self.landlock_fd;
-        let child_end = self.channel.as_ref().map(|(_, child)| child.as_raw_fd());
+        let child_end = self.supervised.as_ref().map(|(_, _, child)| child.as_raw_fd());
+        let nofile = self.nofile;
         move || unsafe {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -494,24 +562,34 @@ impl Prepared {
                 return Err(std::io::Error::last_os_error());
             }
             if let Some(sock) = child_end {
+                // The command must not keep the listener: whoever holds it
+                // answers the calls. A failure here fails the spawn.
                 let sent = send_fd(sock, listener as RawFd);
                 libc::close(listener as RawFd);
                 sent?;
+            }
+            // Last: until exec, the descriptor table is a copy of the server's,
+            // and the listener above had to fit under the server's limit.
+            if let Some(limit) = nofile {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
             }
             Ok(())
         }
     }
 
-    /// After a successful spawn: receive the listener and start answering
-    /// the child's `connect()` calls (only with an allowlist).
-    fn start(self, policy: Arc<Policy>) -> Result<(), String> {
-        let Some((server_end, child_end)) = self.channel else {
+    /// After a successful spawn: receive the command's listener and hand it to
+    /// the sandbox's supervisor (only with an allowlist).
+    ///
+    /// The command's socket calls wait in the kernel until then, so nothing is
+    /// lost in between. On an error the caller must kill the command: nobody
+    /// would answer its calls.
+    pub fn attach(self) -> Result<(), String> {
+        let Some((place, server_end, child_end)) = self.supervised else {
             return Ok(());
         };
         drop(child_end);
         let listener = recv_fd(server_end.as_raw_fd()).map_err(|e| format!("no seccomp listener from child: {e}"))?;
-        std::thread::spawn(move || supervise(Arc::new(listener), policy));
-        Ok(())
+        place.register(listener)
     }
 }
 
@@ -566,210 +644,272 @@ fn recv_fd(sock: RawFd) -> std::io::Result<OwnedFd> {
 // Connect supervisor
 // ---------------------------------------------------------------------------
 //
-// With an allowlist, the server does not run the command directly. It runs
-// itself again (`sbx-server --net-supervise RULES -- ARGV...`) with the
-// sandbox's uid, home, rlimits and Landlock domain, and that process starts
-// the command and answers its socket calls:
+// A seccomp filter is installed by a process on itself and inherited by its
+// descendants, so there is no installing one "for the sandbox": with an
+// allowlist, every command the server starts installs the filter with a
+// listener of its own, and hands that listener to the server before it runs
+// anything, for the sandbox's supervisor. The supervisor is a few threads of the server,
+// started with the sandbox and stopped when it is deleted (in dedicated mode:
+// started and stopped with the server).
 //
+// - It answers for every process of the sandbox, whichever command started it
+//   and however long it lives. A listener is served until the last process
+//   that carries its filter exits (a `server &`, a `setsid` daemon, a tmux
+//   server), then dropped. No process runs with the filter and nobody to
+//   answer it: a command the supervisor has no room for is refused before it
+//   is spawned, one whose listener cannot be handed over is killed before the
+//   request returns, and until the hand-over its calls wait in the kernel.
 // - It creates the sandbox's IP sockets and installs them as the result of
 //   `socket()` (`SECCOMP_ADDFD_FLAG_SEND`), so it holds the same open file as
 //   the sandbox. Connecting that handle connects the sandbox's socket: epoll
 //   registrations, duplicated descriptors, socket options and EISCONN behave
 //   as they do without a policy. (`pidfd_getfd` would avoid holding handles,
-//   but the Jobs seccomp profile refuses it without CAP_SYS_PTRACE.)
-// - It lives in the command's process group and under the sandbox's limits:
-//   a timeout or kill ends it together with the command, and its threads
-//   count against the sandbox's RLIMIT_NPROC, not the server's.
-// - It is a subreaper, so orphaned descendants stay under it while the
-//   command runs. When the command exits, the supervisor exits too, and
-//   leftover background processes lose their allowlisted access (ENOSYS).
-// - It is not dumpable, so the sandbox (same uid) cannot ptrace it or write
-//   to its memory. It can kill it; then connects fail (ENOSYS): closed.
+//   but the Jobs seccomp profile refuses it without CAP_SYS_PTRACE.) Handles
+//   are per sandbox, so a socket created in one command connects in another.
+// - The sandbox cannot stop it, because it is not in the sandbox. It has no
+//   process of its own to signal, and it shares no process group with a
+//   command: a timeout or a kill ends the command and nothing else. What
+//   protects it is what protects the server: another uid (a pooled sandbox's,
+//   or the `DedicatedUser`'s). A sandbox cannot signal the server (`kill -1`
+//   included), trace it, change its limits or its scheduling, or open its
+//   memory or its descriptors. A dedicated server that is not root shares its
+//   uid with its commands, so the uid protects nothing: there the server is
+//   out of reach because it is not dumpable (no /proc/<pid>/mem, no
+//   descriptor taken without CAP_SYS_PTRACE; the filter refuses ptrace
+//   itself) and, as pid 1 of its container, ignores the signals sent from
+//   inside. Such a sandbox can still bring the whole server down (`prlimit`,
+//   or a signal where the server is not pid 1). That ends the sandbox, it
+//   does not open it: however the listeners end up
+//   closed (a deleted sandbox, a server that exits or restarts), the kernel
+//   fails the calls nobody answers with ENOSYS.
+// - It reads the arguments of `connect()` from /proc/<pid>/mem. The kernel
+//   allows that to the caller's own user, and under Yama to an ancestor of the
+//   caller. The server is that ancestor: orphans re-parent to it (see
+//   `exec::spawn_orphan_reaper`). The supervisor's threads take the uid and
+//   gid its commands run as as *filesystem* ids, which is what the check
+//   compares, and so they can read that sandbox. Without CAP_SYS_PTRACE (as
+//   on Jobs), they can read no other: changing the filesystem uid drops the
+//   filesystem capabilities, not CAP_SYS_PTRACE. Their real, effective and
+//   saved ids stay the server's, which is what the kernel compares before it
+//   lets a sandbox signal or inspect a thread.
+// - What a sandbox can make it spend is the server's (the threads no longer
+//   count against the sandbox's RLIMIT_NPROC, nor the descriptors against its
+//   RLIMIT_NOFILE), so it is bounded per sandbox: two threads plus
+//   `MAX_PENDING_CALLS`, `fd_share` descriptors for listeners and as many for
+//   sockets. Each sandbox has its own supervisor, with its own threads and
+//   its own bounds: one sandbox cannot use up what the server or another
+//   sandbox needs, nor hold up the calls of another.
 
-/// Exit code of a supervisor whose setup failed (the server reports the error itself).
-const SETUP_FAILED: i32 = 126;
-/// How long the server waits for a supervisor to start its command.
-const SETUP_TIMEOUT_MS: i32 = 30_000;
+/// Socket calls of one sandbox answered at a time (one thread each); past it
+/// they fail with EAGAIN.
+const MAX_PENDING_CALLS: usize = 64;
+/// Stack size of the threads that answer a call. A call only needs a few small
+/// buffers, and the default 2 MiB per thread adds up over many sandboxes.
+const WORKER_STACK: usize = 256 * 1024;
+/// Most descriptors one supervisor takes in the server for listeners, and again for sockets.
+const MAX_SUPERVISOR_FDS: usize = 16 * 1024;
+/// A share of descriptors small enough to get in the way of ordinary programs
+/// (said once in the server's log).
+const LOW_FD_SHARE: usize = 256;
+/// Connected sockets a supervisor remembers, to answer EISCONN; past it, EACCES.
+const MAX_CONNECTED: usize = 16 * 1024;
+/// Epoll key of the descriptor that wakes a supervisor up to stop it.
+const WAKE_KEY: u64 = u64::MAX;
 
-/// A pipe a supervisor reports its setup on: (read end, write end), both
-/// close-on-exec. The server clears the flag on the write end in the
-/// supervisor's child only (`inherit_fd`), so no other command inherits it.
-pub fn status_pipe() -> Result<(OwnedFd, OwnedFd), String> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+/// How many descriptors of the server one sandbox's supervisor may hold for
+/// seccomp listeners (one per command that still has a running process), and
+/// as many again for the sockets it holds until they connect.
+///
+/// These are the server's descriptors: without a share per sandbox, one
+/// sandbox could take them all, and the server could no longer accept a
+/// request or supervise another sandbox. With `sandboxes` on the host, all the
+/// supervisors together hold at most half of the server's limit. (A call being
+/// answered takes one more for the instant it reads its caller's memory: at
+/// most `MAX_PENDING_CALLS` per sandbox, out of the other half.)
+///
+/// To have something to share, the server first raises its own limit as far as
+/// it may (container runtimes often start a process at 1024 of 524288). Its
+/// commands do not see that: see `NOFILE_BEFORE`.
+fn fd_share(sandboxes: usize) -> usize {
+    let mut limit = *NOFILE_BEFORE.get_or_init(|| {
+        let mut limit = libc::rlimit { rlim_cur: 1024, rlim_max: 1024 };
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: limit.rlim_max, ..limit });
+        }
+        limit
+    });
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    fd_share_of(limit.rlim_cur, sandboxes)
 }
 
-/// Pre-exec hook that lets the exec'd program inherit `fd`.
-pub fn inherit_fd(fd: RawFd) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
-    move || {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
+/// The server's descriptor limit before `fd_share` raised it. A command
+/// inherits the server's limits, so the hook of a supervised command puts this
+/// one back (in host mode, `sandboxes::pre_exec_isolation` then sets the
+/// sandbox's own, as it does for every command).
+static NOFILE_BEFORE: OnceLock<libc::rlimit> = OnceLock::new();
+
+fn fd_share_of(server_limit: u64, sandboxes: usize) -> usize {
+    (server_limit / 4 / sandboxes.max(1) as u64).clamp(1, MAX_SUPERVISOR_FDS as u64) as usize
+}
+
+/// The supervisor of one sandbox: see "Connect supervisor" above.
+struct Supervisor {
+    shared: Arc<Shared>,
+    /// The dispatcher and the sweeper, until `shutdown` joins them.
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// What the threads of one supervisor share.
+struct Shared {
+    policy: Arc<Policy>,
+    /// Watches every listener, and `wake`.
+    epoll: OwnedFd,
+    /// An eventfd, written to stop the dispatcher.
+    wake: OwnedFd,
+    stopped: AtomicBool,
+    listeners: Mutex<Listeners>,
+    sockets: Sockets,
+    /// Calls being answered right now.
+    pending: AtomicUsize,
+    /// The `connect()` calls among them, by listener and call: see `abort_orphaned_connects`.
+    connecting: Mutex<HashMap<(RawFd, u64), Connecting>>,
+    /// The sandbox's share of the server's descriptors (`fd_share`).
+    max_fds: usize,
+    /// Whether the "cannot read connect() arguments" hint was logged: a
+    /// sandbox must not be able to fill the server's log.
+    warned: AtomicBool,
+}
+
+/// A `connect()` being made for a caller.
+struct Connecting {
+    listener: Arc<OwnedFd>,
+    id: u64,
+    sock: Arc<OwnedFd>,
+    /// The caller was already gone at the last sweep.
+    orphaned: bool,
+}
+
+/// The seccomp listener of every command that still has a running process, by epoll key.
+#[derive(Default)]
+struct Listeners {
+    next_key: u64,
+    by_key: HashMap<u64, Arc<OwnedFd>>,
+    /// Commands being started: their listener is not here yet, its place is taken.
+    starting: usize,
+}
+
+/// The place of one command among the listeners of its sandbox's supervisor,
+/// held from before the command is spawned until its listener is registered.
+struct Reservation(Arc<Shared>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.listeners.lock().unwrap().starting -= 1;
+    }
+}
+
+impl Supervisor {
+    fn start(policy: Arc<Policy>, uid: Option<u32>, max_fds: usize) -> Result<Supervisor, String> {
+        let failed =
+            |what: &str| format!("cannot start the network supervisor: {what}: {}", std::io::Error::last_os_error());
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epoll < 0 {
+            return Err(failed("epoll"));
+        }
+        let epoll = unsafe { OwnedFd::from_raw_fd(epoll) };
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(failed("eventfd"));
+        }
+        let wake = unsafe { OwnedFd::from_raw_fd(wake) };
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: WAKE_KEY };
+        if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, wake.as_raw_fd(), &mut event) } != 0 {
+            return Err(failed("epoll"));
+        }
+        let shared = Arc::new(Shared {
+            policy,
+            epoll,
+            wake,
+            stopped: AtomicBool::new(false),
+            listeners: Mutex::default(),
+            sockets: Sockets::new(max_fds),
+            pending: AtomicUsize::new(0),
+            connecting: Mutex::default(),
+            max_fds,
+            warned: AtomicBool::new(false),
+        });
+        // The dispatcher takes the sandbox's filesystem ids first, and starts
+        // every other thread of the supervisor itself: a thread starts with
+        // the ids of the thread that created it.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let dispatcher = std::thread::Builder::new().name("net-supervisor".into()).spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let sweeper = uid.map_or(Ok(()), take_fs_ids).and_then(|()| {
+                    let shared = Arc::clone(&shared);
+                    std::thread::Builder::new().name("net-sweeper".into()).spawn(move || sweep_loop(&shared))
+                });
+                let started = sweeper.is_ok();
+                let _ = ready_tx.send(sweeper);
+                if started {
+                    dispatch(&shared);
+                }
+            }
+        });
+        let dispatcher = dispatcher.map_err(|e| format!("cannot start the network supervisor: {e}"))?;
+        let sweeper = match ready_rx.recv() {
+            Ok(Ok(sweeper)) => sweeper,
+            Ok(Err(e)) => return Err(format!("cannot start the network supervisor: {e}")),
+            Err(_) => return Err("cannot start the network supervisor".into()),
+        };
+        Ok(Supervisor { shared, threads: Mutex::new(vec![dispatcher, sweeper]) })
+    }
+
+    /// Stop answering and release every listener and socket. Returns once the
+    /// supervisor's threads are gone (calls still being answered end on their
+    /// own, as soon as they see that their caller is dead).
+    fn shutdown(&self) {
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        let one = 1u64.to_ne_bytes();
+        unsafe { libc::write(self.shared.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        for thread in self.threads.lock().unwrap().drain(..) {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Give the calling thread the sandbox's uid and gid as filesystem ids, so it
+/// may read the memory and the descriptor table of that sandbox's processes
+/// (and, without CAP_SYS_PTRACE, of no other sandbox: the fsuid change keeps it).
+/// The dedicated file routes use it too (`DedicatedUser::take_fs_ids`).
+///
+/// Only the filesystem ids: with the server's real, effective and saved ids,
+/// the thread stays out of reach of the sandbox's signals and of its ptrace.
+/// The raw syscalls change the calling thread alone.
+pub fn take_fs_ids(uid: u32) -> std::io::Result<()> {
+    let id = uid as libc::c_long;
+    unsafe {
+        libc::syscall(libc::SYS_setfsgid, id);
+        libc::syscall(libc::SYS_setfsuid, id);
+        // Neither call reports an error: both return the previous id, so ask again.
+        if libc::syscall(libc::SYS_setfsgid, id) != id || libc::syscall(libc::SYS_setfsuid, id) != id {
+            return Err(std::io::Error::other(format!("cannot take the filesystem ids of uid {uid}")));
+        }
+        // Changing them resets the process's dumpable flag to the system
+        // default (fs.suid_dumpable). The server is never dumpable (see main).
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(())
     }
-}
-
-/// Wait until a supervisor has started its command (EOF on the status pipe),
-/// or return the setup error it reported.
-pub fn await_supervisor(status: OwnedFd) -> Result<(), String> {
-    let mut pfd = libc::pollfd { fd: status.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    let deadline = Instant::now() + Duration::from_millis(SETUP_TIMEOUT_MS as u64);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
-        match unsafe { libc::poll(&mut pfd, 1, left) } {
-            0 => return Err("network supervisor did not start the command in time".into()),
-            n if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
-            _ => break,
-        }
-    }
-    let mut message = String::new();
-    let _ = std::io::Read::take(std::fs::File::from(status), 4096).read_to_string(&mut message);
-    if message.is_empty() {
-        Ok(())
-    } else {
-        Err(message)
-    }
-}
-
-/// argv[1] that turns the binary into a connect supervisor.
-pub const SUPERVISOR_FLAG: &str = "--net-supervise";
-
-/// Stack size of the supervisor's worker threads (one per pending call).
-const WORKER_STACK: usize = 256 * 1024;
-/// Concurrent `connect()` calls one supervisor handles; past it they fail with EAGAIN.
-const MAX_PENDING_CONNECTS: usize = 64;
-
-impl Policy {
-    /// The rules as allowlist entries with every hostname already resolved,
-    /// to hand to a supervisor without resolving anything again.
-    pub fn resolved_allowlist(&self) -> String {
-        let entries: Vec<String> = self
-            .rules
-            .iter()
-            .map(|rule| {
-                let net = format!("{}/{}", rule.addr, rule.prefix);
-                match (rule.port, rule.addr) {
-                    (None, _) => net,
-                    (Some(port), IpAddr::V4(_)) => format!("{net}:{port}"),
-                    (Some(port), IpAddr::V6(_)) => format!("[{net}]:{port}"),
-                }
-            })
-            .collect();
-        serde_json::json!({ "allow": entries }).to_string()
-    }
-
-    /// Whether commands run through a connect supervisor (anything allowed at all).
-    pub fn needs_supervisor(&self) -> bool {
-        !self.rules.is_empty()
-    }
-}
-
-/// What the server runs as a connect supervisor: its own image, through the
-/// `/proc/self/exe` magic link rather than its path on disk. A sandbox that
-/// runs as the server's user (a server that is not root) can replace the file
-/// at that path, and the supervisor runs without the sandbox's restrictions:
-/// exec'ing the path would hand the next allowlisted command an unrestricted
-/// parent of its choosing.
-/// The link always resolves to the inode the server was started from.
-pub const SUPERVISOR_EXE: &str = "/proc/self/exe";
-
-/// The path of this binary on disk (Landlock lets host-mode sandboxes execute it,
-/// as their supervisor; see `SUPERVISOR_EXE` for why it is not exec'd by path).
-pub fn server_exe() -> Result<&'static std::path::Path, String> {
-    static EXE: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
-    EXE.get_or_init(|| std::env::current_exe().map_err(|e| format!("cannot locate the server binary: {e}")))
-        .as_deref()
-        .map_err(Clone::clone)
-}
-
-/// Entry point of `sbx-server --net-supervise ...`; None when not invoked that way.
-pub fn supervisor_main() -> Option<i32> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) != Some(SUPERVISOR_FLAG) {
-        return None;
-    }
-    Some(run_supervisor(&args[2..]))
-}
-
-fn run_supervisor(args: &[String]) -> i32 {
-    let (Some(rules), Some(status_fd), Some("--"), Some(program)) = (
-        args.first(),
-        args.get(1).and_then(|fd| fd.parse::<RawFd>().ok()),
-        args.get(2).map(String::as_str),
-        args.get(3),
-    ) else {
-        eprintln!("usage: sbx-server {SUPERVISOR_FLAG} RULES STATUS_FD -- PROGRAM [ARGS...]");
-        return 2;
-    };
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-        // The command must not inherit it: the server reads it until it closes.
-        libc::fcntl(status_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    let status = unsafe { OwnedFd::from_raw_fd(status_fd) };
-    // A setup error goes to the server, which reports it as the spawn error it
-    // would have been without a supervisor, instead of as the command's output.
-    let fail = |message: String| {
-        // One write: the pipe holds far more than any message.
-        unsafe { libc::write(status.as_raw_fd(), message.as_ptr().cast(), message.len()) };
-        SETUP_FAILED
-    };
-    let policy = serde_json::from_str(rules)
-        .map_err(|e| e.to_string())
-        .and_then(|value| Policy::parse_with(&value, |host| Err(format!("unresolved hostname {host:?}"))));
-    let policy = match policy {
-        Ok(policy) if policy.needs_supervisor() => Arc::new(policy),
-        Ok(_) => return fail("network supervisor: needs a non-empty allowlist".into()),
-        Err(e) => return fail(format!("network supervisor: {e}")),
-    };
-    let prepared = match Prepared::new(&policy) {
-        Ok(prepared) => prepared,
-        Err(e) => return fail(format!("network supervisor: {e}")),
-    };
-    let mut command = std::process::Command::new(program);
-    command.args(&args[4..]);
-    unsafe { command.pre_exec(prepared.hook()) };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        // Worded like the server's own spawn error.
-        Err(e) => return fail(format!("failed to spawn '{program}': {e}")),
-    };
-    let main_pid = child.id() as libc::pid_t;
-    if let Err(e) = prepared.start(policy) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return fail(format!("network supervisor: {e}"));
-    }
-    // EOF on the status pipe: the command runs, supervised.
-    drop(status);
-    // Reap whatever ends up under us (we are a subreaper) until the command
-    // exits, then exit the same way so the server reports its status.
-    loop {
-        let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-        if pid < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return 1;
-        }
-        if pid != main_pid {
-            continue;
-        }
-        if libc::WIFSIGNALED(status) {
-            let signal = libc::WTERMSIG(status);
-            unsafe {
-                libc::signal(signal, libc::SIG_DFL);
-                libc::raise(signal);
-            }
-            return 128 + signal;
-        }
-        return libc::WEXITSTATUS(status);
-    }
+    Ok(())
 }
 
 #[repr(C)]
@@ -818,8 +958,8 @@ const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
 
 /// How often handles on sockets nobody uses any more are dropped.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
-/// A socket younger than this is never swept: it may not be in the caller's
-/// descriptor table yet.
+/// A socket younger than this is never taken for closed: it may not be in the
+/// caller's descriptor table yet.
 const SWEEP_GRACE: Duration = Duration::from_secs(2);
 
 /// The supervisor's handles on the IP sockets of the sandbox, by inode.
@@ -831,51 +971,82 @@ const SWEEP_GRACE: Duration = Duration::from_secs(2);
 /// once it is not needed (connected, listening, or closed by the sandbox), so
 /// the supervisor never keeps a socket alive that the sandbox closed for longer
 /// than one sweep.
-#[derive(Default)]
 struct Sockets {
     /// Not connected yet: (handle, created at).
-    open: Mutex<HashMap<u64, (OwnedFd, Instant)>>,
+    open: Mutex<HashMap<u64, (Arc<OwnedFd>, Instant)>>,
     /// Connected and released; a new connect() on them is EISCONN.
     connected: Mutex<BTreeSet<u64>>,
+    /// Most handles held at a time: they are descriptors of the server.
+    max_open: usize,
 }
 
 impl Sockets {
-    fn handle(&self, inode: u64) -> Option<OwnedFd> {
-        self.open.lock().unwrap().get(&inode).and_then(|(fd, _)| fd.try_clone().ok())
+    fn new(max_open: usize) -> Sockets {
+        Sockets { open: Mutex::default(), connected: Mutex::default(), max_open }
+    }
+
+    /// Hold a socket the sandbox is about to receive. False when the sandbox
+    /// already has as many unconnected sockets as the supervisor may hold.
+    fn hold(&self, inode: u64, sock: OwnedFd) -> bool {
+        self.connected.lock().unwrap().remove(&inode);
+        let mut open = self.open.lock().unwrap();
+        if open.len() >= self.max_open {
+            return false;
+        }
+        open.insert(inode, (Arc::new(sock), Instant::now()));
+        true
+    }
+
+    /// The handle itself, not a duplicate: a call being answered takes no
+    /// descriptor of the server.
+    fn handle(&self, inode: u64) -> Option<Arc<OwnedFd>> {
+        self.open.lock().unwrap().get(&inode).map(|(fd, _)| Arc::clone(fd))
     }
 
     fn release(&self, inode: u64, connected: bool) {
         self.open.lock().unwrap().remove(&inode);
         if connected {
-            self.connected.lock().unwrap().insert(inode);
+            let mut known = self.connected.lock().unwrap();
+            if known.len() < MAX_CONNECTED {
+                known.insert(inode);
+            }
         }
     }
 
     /// Drop the handles that are no longer needed.
     fn sweep(&self) {
         let now = Instant::now();
-        let candidates: Vec<(u64, RawFd)> = {
-            let open = self.open.lock().unwrap();
-            if open.is_empty() && self.connected.lock().unwrap().is_empty() {
+        let candidates: Vec<u64> = {
+            let mut open = self.open.lock().unwrap();
+            let mut connected = self.connected.lock().unwrap();
+            if open.is_empty() && connected.is_empty() {
                 return;
             }
-            open.iter()
-                .filter(|(_, (_, at))| now - *at >= SWEEP_GRACE)
-                .map(|(&ino, (fd, _))| (ino, fd.as_raw_fd()))
-                .collect()
+            // Sockets whose non-blocking connect() completed: seen on the
+            // handle itself, so released whatever their age.
+            open.retain(|&inode, (fd, _)| {
+                let done = is_connected(fd.as_raw_fd());
+                if done && connected.len() < MAX_CONNECTED {
+                    connected.insert(inode);
+                }
+                !done
+            });
+            open.iter().filter(|(_, (_, at))| now - *at >= SWEEP_GRACE).map(|(&inode, _)| inode).collect()
         };
+        // Sockets the sandbox closed: nobody has them any more.
         let in_use = sandbox_socket_inodes();
         let mut open = self.open.lock().unwrap();
-        let mut connected = self.connected.lock().unwrap();
-        for (inode, fd) in candidates {
-            if is_connected(fd) {
-                connected.insert(inode);
-                open.remove(&inode);
-            } else if !in_use.contains(&inode) {
+        for inode in candidates {
+            if !in_use.contains(&inode) {
                 open.remove(&inode);
             }
         }
-        connected.retain(|inode| in_use.contains(inode));
+        self.connected.lock().unwrap().retain(|inode| in_use.contains(inode));
+    }
+
+    fn clear(&self) {
+        self.open.lock().unwrap().clear();
+        self.connected.lock().unwrap().clear();
     }
 }
 
@@ -885,8 +1056,8 @@ fn is_connected(fd: RawFd) -> bool {
     unsafe { libc::getpeername(fd, (&mut addr as *mut libc::sockaddr_storage).cast(), &mut len) == 0 }
 }
 
-/// Inodes of every socket in the descriptor table of a process we can see,
-/// other than ourselves.
+/// Inodes of every socket in the descriptor table of a process the calling
+/// thread may inspect, other than the server: the sandbox's processes.
 fn sandbox_socket_inodes() -> BTreeSet<u64> {
     let me = std::process::id().to_string();
     let mut inodes = BTreeSet::new();
@@ -911,58 +1082,169 @@ fn socket_inode_of(link: &std::path::Path) -> Option<u64> {
     link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
 }
 
-/// Answer the calls of the command (and its descendants) until all of them
-/// have exited.
-fn supervise(listener: Arc<OwnedFd>, policy: Arc<Policy>) {
-    static PENDING: AtomicUsize = AtomicUsize::new(0);
-    let sockets = Arc::new(Sockets::default());
-    {
-        let sockets = Arc::clone(&sockets);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(SWEEP_INTERVAL);
-            sockets.sweep();
-        });
+/// The sweeper thread of one supervisor.
+fn sweep_loop(shared: &Shared) {
+    let mut pause = SWEEP_INTERVAL;
+    while !shared.stopped.load(Ordering::SeqCst) {
+        std::thread::park_timeout(pause);
+        if shared.stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let started = Instant::now();
+        shared.abort_orphaned_connects();
+        shared.sockets.sweep();
+        // A sweep reads every descriptor of the sandbox's processes, on the
+        // server's time: however many the sandbox opens, sweeping stays a
+        // small part of what this thread does.
+        pause = SWEEP_INTERVAL.max(started.elapsed() * 4);
     }
-    let fd = listener.as_raw_fd();
-    loop {
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+}
+
+impl Reservation {
+    /// Start answering the calls of the command, made through `listener`.
+    fn register(self, listener: OwnedFd) -> Result<(), String> {
+        let shared = &self.0;
+        let mut listeners = shared.listeners.lock().unwrap();
+        if shared.stopped.load(Ordering::SeqCst) {
+            return Err("the sandbox's network supervisor is stopped".into());
+        }
+        let key = listeners.next_key;
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: key };
+        if unsafe { libc::epoll_ctl(shared.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, listener.as_raw_fd(), &mut event) }
+            != 0
+        {
+            return Err(format!("cannot supervise the command: {}", std::io::Error::last_os_error()));
+        }
+        listeners.next_key += 1;
+        listeners.by_key.insert(key, Arc::new(listener));
+        Ok(())
+    }
+}
+
+impl Shared {
+    /// Take the place of the listener of a command that is about to start.
+    ///
+    /// A listener is a descriptor of the server, held for as long as a process
+    /// of the command runs, so a sandbox has a bounded number of them. Asked
+    /// before the command is spawned: past the bound it is refused, rather
+    /// than started and then killed.
+    fn reserve(self: &Arc<Self>) -> Result<Reservation, String> {
+        let mut listeners = self.listeners.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("the sandbox's network supervisor is stopped".into());
+        }
+        if listeners.by_key.len() + listeners.starting >= self.max_fds {
+            return Err(format!(
+                "too many commands of this sandbox still have a running process under its network allowlist (max {})",
+                self.max_fds
+            ));
+        }
+        listeners.starting += 1;
+        Ok(Reservation(Arc::clone(self)))
+    }
+
+    /// End the `connect()` calls that nobody waits for any more.
+    ///
+    /// A thread that connects for a caller never blocks in `connect()`: it
+    /// makes the socket non-blocking first, and gives up within 100 ms of its
+    /// caller's death. But the socket is the sandbox's too, and the sandbox can
+    /// clear O_NONBLOCK between our `fcntl` and our `connect()`. The thread then
+    /// blocks for as long as the kernel retries, which the sandbox also sets
+    /// (TCP_SYNCNT: hours), holding one of the sandbox's `MAX_PENDING_CALLS`.
+    /// So a connect whose caller was already gone one sweep ago is cut short by
+    /// shutting its socket down, and all of them are when the supervisor stops:
+    /// no thread of the server outlives a sandbox. Returns how many connects
+    /// are still being made.
+    fn abort_orphaned_connects(&self) -> usize {
+        let stopped = self.stopped.load(Ordering::SeqCst);
+        let mut connecting = self.connecting.lock().unwrap();
+        for connect in connecting.values_mut() {
+            if !stopped && still_pending(&connect.listener, connect.id) {
                 continue;
             }
-            return;
+            if stopped || connect.orphaned {
+                unsafe { libc::shutdown(connect.sock.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+            connect.orphaned = true;
         }
-        if pfd.revents & libc::POLLIN == 0 {
-            return; // POLLHUP: no process uses this filter any more
-        }
-        let mut req: Notif = unsafe { std::mem::zeroed() };
-        if unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut req) } != 0 {
-            continue; // the caller died or was interrupted in the meantime
-        }
-        // One thread per call, so a slow connect does not hold up the others,
-        // but a bounded number of them.
-        if PENDING.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_CONNECTS {
-            PENDING.fetch_sub(1, Ordering::SeqCst);
-            respond(&listener, req.id, Verdict::Return(-libc::EAGAIN));
-            continue;
-        }
-        let (worker_listener, policy, sockets) = (Arc::clone(&listener), Arc::clone(&policy), Arc::clone(&sockets));
-        // A small stack: the supervisor runs under the sandbox's memory limit
-        // (RLIMIT_AS), and the default 2 MiB per thread adds up to 128 MiB at
-        // MAX_PENDING_CONNECTS. A call only needs a few small buffers.
-        let spawned = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
-            let verdict = match req.data.nr as libc::c_long {
-                libc::SYS_socket => on_socket(&worker_listener, &req, &sockets),
-                libc::SYS_listen => on_listen(&req, &sockets),
-                _ => on_connect(&worker_listener, &req, &policy, &sockets),
+        connecting.len()
+    }
+
+    /// Stop watching a listener. It closes once no call made through it is being answered.
+    fn forget(&self, key: u64) {
+        if let Some(listener) = self.listeners.lock().unwrap().by_key.remove(&key) {
+            unsafe {
+                libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_DEL, listener.as_raw_fd(), std::ptr::null_mut())
             };
-            respond(&worker_listener, req.id, verdict);
-            PENDING.fetch_sub(1, Ordering::SeqCst);
-        });
-        if spawned.is_err() {
-            PENDING.fetch_sub(1, Ordering::SeqCst);
-            respond(&listener, req.id, Verdict::Return(-libc::EAGAIN));
         }
+    }
+}
+
+/// The dispatcher thread of one supervisor: receive the calls of every process
+/// of the sandbox, until the supervisor is stopped.
+fn dispatch(shared: &Arc<Shared>) {
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+    while !shared.stopped.load(Ordering::SeqCst) {
+        let ready = unsafe { libc::epoll_wait(shared.epoll.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("sbx-server: network supervisor stopped: {error}");
+            break;
+        }
+        for event in &events[..ready as usize] {
+            let (key, state) = (event.u64, event.events);
+            // `wake` is only ever written to stop us, which the loop condition sees.
+            let listener = shared.listeners.lock().unwrap().by_key.get(&key).cloned();
+            let Some(listener) = listener else { continue };
+            if state & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0 {
+                shared.forget(key); // no process uses this command's filter any more
+            } else if state & libc::EPOLLIN as u32 != 0 {
+                receive(shared, &listener);
+            }
+        }
+    }
+    // Closing the listeners fails the calls of whatever is left with ENOSYS.
+    shared.stopped.store(true, Ordering::SeqCst);
+    let keys: Vec<u64> = shared.listeners.lock().unwrap().by_key.keys().copied().collect();
+    keys.into_iter().for_each(|key| shared.forget(key));
+    // Again until none is left (or it takes too long to wait for): a thread
+    // that had not reached its connect() yet is cut short on a later round.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while shared.abort_orphaned_connects() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shared.sockets.clear();
+}
+
+/// Take one call from a listener that has some, and answer it on a thread of its own.
+fn receive(shared: &Arc<Shared>, listener: &Arc<OwnedFd>) {
+    let mut req: Notif = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_RECV as libc::Ioctl, &mut req) } != 0 {
+        return; // the caller died or was interrupted in the meantime
+    }
+    // One thread per call, so a slow connect does not hold up the others,
+    // but a bounded number of them for the sandbox.
+    if shared.pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_CALLS {
+        shared.pending.fetch_sub(1, Ordering::SeqCst);
+        respond(listener, req.id, Verdict::Return(-libc::EAGAIN));
+        return;
+    }
+    let (worker, worker_listener) = (Arc::clone(shared), Arc::clone(listener));
+    let spawned = std::thread::Builder::new().stack_size(WORKER_STACK).spawn(move || {
+        let verdict = match req.data.nr as libc::c_long {
+            libc::SYS_socket => on_socket(&worker_listener, &req, &worker.sockets),
+            libc::SYS_listen => on_listen(&worker_listener, &req, &worker.sockets),
+            _ => on_connect(&worker_listener, &req, &worker),
+        };
+        respond(&worker_listener, req.id, verdict);
+        worker.pending.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        shared.pending.fetch_sub(1, Ordering::SeqCst);
+        respond(listener, req.id, Verdict::Return(-libc::EAGAIN));
     }
 }
 
@@ -1019,8 +1301,9 @@ fn on_socket(listener: &OwnedFd, req: &Notif, sockets: &Sockets) -> Verdict {
         newfd_flags: if kind & libc::SOCK_CLOEXEC != 0 { libc::O_CLOEXEC as u32 } else { 0 },
     };
     // Registered before the caller can see it, so its connect() finds it.
-    sockets.connected.lock().unwrap().remove(&inode);
-    sockets.open.lock().unwrap().insert(inode, (sock, Instant::now()));
+    if !sockets.hold(inode, sock) {
+        return Verdict::Return(-libc::EMFILE);
+    }
     if unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_ADDFD as libc::Ioctl, &mut addfd) } < 0 {
         let err = last_errno();
         sockets.release(inode, false);
@@ -1039,14 +1322,20 @@ fn caller_socket(pid: u32, fd: u64) -> Result<u64, i32> {
 
 /// `listen()`: a listening socket will not connect, so stop holding it (a
 /// held listener would stay bound after the sandbox closed it).
-fn on_listen(req: &Notif, sockets: &Sockets) -> Verdict {
-    if let Ok(inode) = caller_socket(req.pid, req.data.args[0]) {
+fn on_listen(listener: &OwnedFd, req: &Notif, sockets: &Sockets) -> Verdict {
+    let inode = caller_socket(req.pid, req.data.args[0]);
+    // As in `on_connect`: only trust what was read through a pid that is still the caller's.
+    if !still_pending(listener, req.id) {
+        return Verdict::Return(-libc::EINTR);
+    }
+    if let Ok(inode) = inode {
         sockets.release(inode, false);
     }
     Verdict::Continue
 }
 
-fn on_connect(listener: &OwnedFd, req: &Notif, policy: &Policy, sockets: &Sockets) -> Verdict {
+fn on_connect(listener: &Arc<OwnedFd>, req: &Notif, shared: &Shared) -> Verdict {
+    let (policy, sockets) = (&shared.policy, &shared.sockets);
     let [fd, addr_ptr, addr_len, ..] = req.data.args;
     let len = addr_len as usize;
     if !(2..=MAX_SOCKADDR).contains(&len) {
@@ -1062,12 +1351,15 @@ fn on_connect(listener: &OwnedFd, req: &Notif, policy: &Policy, sockets: &Socket
         return Verdict::Return(-libc::EINTR);
     }
     if let Err(e) = read {
-        // Usually a process that changed user or made itself non-dumpable (see the README).
-        eprintln!(
-            "sbx-server: network: connect() refused, cannot check its address (pid {}: {e}). A process that \
-             runs as another user or is not dumpable cannot connect under a network allowlist.",
-            req.pid
-        );
+        // Usually a process that changed user or made itself non-dumpable (see
+        // the README). Said once per sandbox: the sandbox decides how often it happens.
+        if !shared.warned.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "sbx-server: network: connect() refused, cannot check its address (pid {}: {e}). A process that \
+                 runs as another user or is not dumpable cannot connect under a network allowlist.",
+                req.pid
+            );
+        }
         return Verdict::Return(-libc::EACCES);
     }
     let Some(dest) = parse_sockaddr(&addr[..len]) else {
@@ -1083,7 +1375,7 @@ fn on_connect(listener: &OwnedFd, req: &Notif, policy: &Policy, sockets: &Socket
         Err(err) => return Verdict::Return(err),
     };
     let Some(sock) = sockets.handle(inode) else {
-        // Already connected, or a socket this supervisor did not create.
+        // Already connected, or a socket this sandbox's supervisor did not create.
         let connected = sockets.connected.lock().unwrap().contains(&inode);
         return Verdict::Return(if connected { -libc::EISCONN } else { -libc::EACCES });
     };
@@ -1091,7 +1383,17 @@ fn on_connect(listener: &OwnedFd, req: &Notif, policy: &Policy, sockets: &Socket
     // copy of it: changing the sandbox's memory now has no effect. If fd now
     // names another socket, we still connect one of the sandbox's sockets to
     // an allowed address.
-    let rc = connect_like_caller(listener, req.id, &sock, &addr[..len]);
+    let key = (listener.as_raw_fd(), req.id);
+    let connecting =
+        Connecting { listener: Arc::clone(listener), id: req.id, sock: Arc::clone(&sock), orphaned: false };
+    shared.connecting.lock().unwrap().insert(key, connecting);
+    // Registered first: a supervisor that stops from here on cuts this connect short.
+    let rc = if shared.stopped.load(Ordering::SeqCst) {
+        -libc::EINTR
+    } else {
+        connect_like_caller(listener, req.id, &sock, &addr[..len])
+    };
+    shared.connecting.lock().unwrap().remove(&key);
     if rc == 0 {
         sockets.release(inode, true);
     }
@@ -1129,7 +1431,8 @@ fn connect_like_caller(listener: &OwnedFd, id: u64, sock: &OwnedFd, addr: &[u8])
         if rc != -libc::EINPROGRESS {
             return rc;
         }
-        let deadline = send_timeout(fd).map(|timeout| Instant::now() + timeout);
+        // `checked_add`: the sandbox sets the timeout, and a panic here would be the server's.
+        let deadline = send_timeout(fd).and_then(|timeout| Instant::now().checked_add(timeout));
         loop {
             let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
             if unsafe { libc::poll(&mut pfd, 1, 100) } > 0 {
@@ -1209,18 +1512,9 @@ mod tests {
     #[test]
     fn resolved_rules_are_limited_at_creation() {
         // Each `cdn.example` entry expands to 256 rules: 4 of them fit, 5 do not.
-        let fits = vec!["cdn.example"; 4];
-        let p = policy(&fits);
-        // What the supervisor of every command parses must parse too.
-        let resolved: serde_json::Value = serde_json::from_str(&p.resolved_allowlist()).unwrap();
-        assert!(Policy::parse_with(&resolved, |h| Err(h.to_string())).is_ok());
-        assert!(p.resolved_allowlist().len() < 128 * 1024);
+        assert_eq!(policy(&["cdn.example"; 4]).rules.len(), MAX_RULES);
         let err = Policy::parse_with(&json!({"allow": vec!["cdn.example"; 5]}), fake_resolve).unwrap_err();
         assert!(err.contains("resolves to 1280 addresses"), "{err}");
-        // The longest rules still fit in one argument at the limit.
-        let v6 = vec!["[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128]:65535"; MAX_RULES];
-        let p = Policy::parse_with(&json!({"allow": v6}), fake_resolve).unwrap();
-        assert!(p.resolved_allowlist().len() < 128 * 1024);
     }
 
     #[test]
@@ -1340,5 +1634,180 @@ mod tests {
         let mut unix = [0u8; 16];
         unix[..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
         assert_eq!(parse_sockaddr(&unix), None);
+    }
+
+    fn allowlist(entries: &[&str]) -> Arc<Policy> {
+        Arc::new(policy(entries))
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn descriptor_shares_stay_under_the_server_limit() {
+        assert_eq!(fd_share_of(1 << 20, 1), MAX_SUPERVISOR_FDS);
+        assert_eq!(fd_share_of(1 << 20, 64), 4096);
+        assert_eq!(fd_share_of(1024, 1), 256);
+        assert_eq!(fd_share_of(1024, 64), 4);
+        // The listeners and the sockets of every supervisor together take at
+        // most half of what the server may open.
+        for (limit, sandboxes) in [(1024, 1), (1024, 64), (4096, 64), (1 << 20, 4096)] {
+            assert!(2 * fd_share_of(limit, sandboxes) as u64 * sandboxes as u64 <= limit / 2, "{limit} / {sandboxes}");
+        }
+        // A limit too low to share still leaves each sandbox one command at a time.
+        assert_eq!(fd_share_of(16, 64), 1);
+        assert_eq!(fd_share_of(1024, usize::MAX), 1);
+    }
+
+    #[test]
+    fn only_an_allowlist_starts_a_supervisor() {
+        let none = Network::new(Arc::new(Policy::parse(&json!("none")).unwrap()), None, 1).unwrap();
+        assert!(none.supervisor.is_none());
+        none.shutdown();
+        assert!(Network::new(allowlist(&["127.0.0.1"]), None, 1).unwrap().supervisor.is_some());
+    }
+
+    /// A pipe stands in for a seccomp listener: its read end hangs up when the
+    /// write end closes, like a listener when the last process of its command exits.
+    fn fake_listener() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    #[test]
+    fn listeners_are_bounded_dropped_with_their_command_and_refused_once_stopped() {
+        let network = Network::supervised(allowlist(&["127.0.0.1"]), None, 2).unwrap();
+        let shared = &network.supervisor.as_ref().unwrap().shared;
+        let watched = || shared.listeners.lock().unwrap().by_key.len();
+        let (first, first_command) = fake_listener();
+        let (second, _second_command) = fake_listener();
+        shared.reserve().unwrap().register(first).unwrap();
+        // A command that is starting counts too: its listener is on its way.
+        let starting = shared.reserve().unwrap();
+        // The sandbox's share of the server's descriptors is used up: a third
+        // command is refused before it is spawned.
+        assert!(shared.reserve().err().unwrap().contains("max 2"));
+        starting.register(second).unwrap();
+        assert!(shared.reserve().err().unwrap().contains("max 2"));
+        // The last process of the first command exits: nothing is kept for it.
+        drop(first_command);
+        wait_until("the listener of an exited command is dropped", || watched() == 1);
+        // A command that fails to start gives its place back.
+        drop(shared.reserve().unwrap());
+        let (third, _third_command) = fake_listener();
+        shared.reserve().unwrap().register(third).unwrap();
+        assert_eq!(shared.listeners.lock().unwrap().starting, 0);
+
+        network.shutdown();
+        assert_eq!(watched(), 0, "a stopped supervisor still holds listeners");
+        assert!(shared.reserve().err().unwrap().contains("stopped"));
+        network.shutdown(); // and again, as when the sandbox entry is dropped after a delete
+    }
+
+    #[test]
+    fn a_host_mode_supervisor_needs_the_sandbox_filesystem_ids() {
+        let me = unsafe { libc::getuid() };
+        // Our own uid is the one any user may take.
+        assert!(Network::supervised(allowlist(&["127.0.0.1"]), Some(me), 8).is_ok());
+        if me != 0 {
+            // Without them it could not check a single connect(): no supervisor, so no sandbox.
+            let err = Network::supervised(allowlist(&["127.0.0.1"]), Some(me + 1), 8).err().unwrap();
+            assert!(err.contains("filesystem ids"), "{err}");
+        }
+    }
+
+    const HELPER: &str = "SBX_NETWORK_TEST_HELPER";
+
+    /// Not a test: the process that the test below leaves behind, run from this binary.
+    #[test]
+    fn helper_process() {
+        let Ok(spec) = std::env::var(HELPER) else { return };
+        let spec: Vec<&str> = spec.split(' ').collect();
+        let [go, allowed, refused] = spec[..] else { std::process::exit(2) };
+        unsafe { libc::setsid() };
+        // Until the command that started us has exited and was reaped.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !std::path::Path::new(go).exists() {
+            if Instant::now() > deadline {
+                std::process::exit(3);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let refused = match std::net::TcpStream::connect(refused) {
+            Ok(_) => 0,
+            Err(e) => e.raw_os_error().unwrap_or(-1),
+        };
+        let mut allowed = std::net::TcpStream::connect(allowed).expect("the allowed destination");
+        allowed.write_all(refused.to_string().as_bytes()).unwrap();
+        std::process::exit(0);
+    }
+
+    /// huggingface_hub#5452: `server &` in one command, used from the next one.
+    /// The supervisor used to end with the command, and every socket call of
+    /// what the command left behind then failed with ENOSYS.
+    #[test]
+    fn a_process_that_outlives_its_command_stays_supervised() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        if crate::landlock::connect_ruleset().is_err() {
+            eprintln!("skipped: needs Landlock ABI 4");
+            return;
+        }
+        // Like the server: orphans re-parent to us, and stay processes whose
+        // memory we may read under Yama.
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (allowed_addr, refused_addr) = (allowed.local_addr().unwrap(), refused.local_addr().unwrap());
+        let network = Network::supervised(allowlist(&[&allowed_addr.to_string()]), None, 8).unwrap();
+        let shared = &network.supervisor.as_ref().unwrap().shared;
+        let go = std::env::temp_dir().join(format!("sbx-network-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&go);
+
+        // The command exits at once and leaves a process behind.
+        let prepared = network.prepare().unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "\"$0\" --exact network::tests::helper_process --nocapture >/dev/null 2>&1 &"])
+            .arg(std::env::current_exe().unwrap())
+            .env(HELPER, format!("{} {allowed_addr} {refused_addr}", go.display()));
+        unsafe { command.pre_exec(prepared.hook()) };
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            // The tests themselves run under a seccomp listener (a sandboxed
+            // build): the kernel allows one per process.
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                eprintln!("skipped: already under a seccomp listener");
+                return;
+            }
+            Err(e) => panic!("cannot spawn the command: {e}"),
+        };
+        prepared.attach().unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::write(&go, b"").unwrap();
+
+        // What it left behind still reaches the allowlist, and only the allowlist.
+        allowed.set_nonblocking(true).unwrap();
+        refused.set_nonblocking(true).unwrap();
+        let mut stream = None;
+        wait_until("the detached process connects", || {
+            stream = allowed.accept().ok().map(|(stream, _)| stream);
+            stream.is_some()
+        });
+        let _ = std::fs::remove_file(&go);
+        let mut stream = stream.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let mut refused_with = String::new();
+        stream.read_to_string(&mut refused_with).unwrap();
+        assert_eq!(refused_with, libc::EACCES.to_string(), "errno of the connect() outside the allowlist");
+        assert!(refused.accept().is_err(), "a connection outside the allowlist went through");
+        // And once it is gone, the supervisor keeps nothing for its command.
+        wait_until("the listener of the command is dropped", || shared.listeners.lock().unwrap().by_key.is_empty());
     }
 }
