@@ -58,6 +58,9 @@ try:
     elif kind == "rthdr":  # IPv6 segment routing header via another host
         srh = bytes([0, 2, 4, 0, 0, 0, 0, 0]) + socket.inet_pton(socket.AF_INET6, "fd00::2")
         socket.socket(socket.AF_INET6).setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RTHDR, srh)
+    elif kind == "rthdr0":  # RFC 2292 type 0 routing header: no type check, no privilege
+        rh0 = bytes([0, 2, 0, 1, 0, 0, 0, 0]) + socket.inet_pton(socket.AF_INET6, "fd00::2")
+        socket.socket(socket.AF_INET6).setsockopt(socket.IPPROTO_IPV6, 5, rh0)  # IPV6_2292RTHDR
     elif kind == "udp":
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("1.1.1.1", 53))
     elif kind == "raw":
