@@ -172,12 +172,11 @@ fn authorize(state: &State, provided: Option<&str>, segments: &[&str]) -> Option
 ///
 /// The two surfaces are mutually exclusive. The dedicated routes (`/v1/exec`,
 /// `/v1/files/*`, `/v1/processes`, `/v1/proxy`) operate without a `SandboxEntry`,
-/// so they run unconfined, in the host's environment, as the job's one user
-/// In host mode that is a shell on the host for
-/// anyone holding the host token, which is not the capability a pooled sandbox
-/// is supposed to confer. Conversely `/v1/sandboxes*` has no meaning when the
-/// job *is* the sandbox. `/health` is handled before this check and stays
-/// available in both.
+/// so they run unconfined, in the host's environment, as the job's one user.
+/// In host mode that is a shell on the host for anyone holding the host token,
+/// which is not the capability a pooled sandbox is supposed to confer.
+/// Conversely `/v1/sandboxes*` has no meaning when the job *is* the sandbox.
+/// `/health` is handled before this check and stays available in both.
 fn route_mode_allowed(host_mode: bool, segments: &[&str]) -> bool {
     let host_scoped = matches!(segments, ["v1", "sandboxes", ..]);
     host_mode == host_scoped

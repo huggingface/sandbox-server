@@ -93,12 +93,14 @@ case "$out" in
         pass "it cannot prlimit the server (which still runs commands)" || fail "the server stopped after a prlimit" ;;
     *) fail "prlimit: $(printf '%s' "$out" | head -c 300)" ;;
 esac
+# Compared to its value before: a CI runner may start the server with a non-zero score.
+oom_before=$(cat "/proc/$server/oom_score_adj")
 out=$(run 'cat /proc/$SERVER/environ && echo LEAK-environ; ls /proc/$SERVER/fd && echo LEAK-fd
     head -c1 /proc/$SERVER/mem && echo LEAK-mem; echo 1000 >/proc/$SERVER/oom_score_adj && echo LEAK-oom; echo done')
 case "$out" in
     *"$SECRET"*|*LEAK*) fail "proc: $(printf '%s' "$out" | head -c 300)" ;;
-    *done*) [ "$(cat "/proc/$server/oom_score_adj")" = 0 ] && pass "it cannot read the server's environ, fds or memory, nor change its OOM score" ||
-        fail "oom_score_adj is $(cat "/proc/$server/oom_score_adj")" ;;
+    *done*) [ "$(cat "/proc/$server/oom_score_adj")" = "$oom_before" ] && pass "it cannot read the server's environ, fds or memory, nor change its OOM score" ||
+        fail "oom_score_adj went from $oom_before to $(cat "/proc/$server/oom_score_adj")" ;;
     *) fail "proc: $(printf '%s' "$out" | head -c 300)" ;;
 esac
 
