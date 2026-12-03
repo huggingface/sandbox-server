@@ -214,6 +214,8 @@ fn spawn(spec: &ExecSpec, tx: SyncSender<Event>) -> Result<SpawnedCommand, Strin
         .stderr(Stdio::piped())
         .process_group(0);
     // Registered first, so it runs before the sandbox's own isolation hook.
+    // Later hooks must not make IP socket calls: nobody answers the filter
+    // until `attach()`, after exec, and spawn() would hang holding OWNED_PIDS.
     // With an allowlist it opens one descriptor (the command's seccomp
     // listener) in a table that is still a copy of the server's, which can
     // hold more than the sandbox's limits let a command open.

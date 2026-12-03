@@ -666,9 +666,11 @@ fn recv_fd(sock: RawFd) -> std::io::Result<OwnedFd> {
 //   caller. The server is that ancestor: orphans re-parent to it (see
 //   `exec::spawn_orphan_reaper`). In host mode the supervisor's threads take
 //   the sandbox's uid and gid as *filesystem* ids, which is what the check
-//   compares, and so they can read that sandbox and no other. Their real,
-//   effective and saved ids stay the server's, which is what the kernel
-//   compares before it lets a sandbox signal or inspect a thread.
+//   compares, and so they can read that sandbox. Without CAP_SYS_PTRACE (as
+//   on Jobs), they can read no other: changing the filesystem uid drops the
+//   filesystem capabilities, not CAP_SYS_PTRACE. Their real, effective and
+//   saved ids stay the server's, which is what the kernel compares before it
+//   lets a sandbox signal or inspect a thread.
 // - What a sandbox can make it spend is the server's (the threads no longer
 //   count against the sandbox's RLIMIT_NPROC, nor the descriptors against its
 //   RLIMIT_NOFILE), so it is bounded per sandbox: two threads plus
@@ -864,7 +866,8 @@ impl Drop for Supervisor {
 }
 
 /// Give the calling thread the sandbox's uid and gid as filesystem ids, so it
-/// may read the memory and the descriptor table of that sandbox's processes.
+/// may read the memory and the descriptor table of that sandbox's processes
+/// (and, without CAP_SYS_PTRACE, of no other sandbox: the fsuid change keeps it).
 ///
 /// Only the filesystem ids: with the server's real, effective and saved ids,
 /// the thread stays out of reach of the sandbox's signals and of its ptrace.
