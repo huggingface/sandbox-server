@@ -446,8 +446,9 @@ pub struct Network {
 }
 
 impl Network {
-    /// Start enforcing `policy` on one sandbox. `uid` is the sandbox's uid in
-    /// host mode, None in dedicated mode (commands run as the server's user).
+    /// Start enforcing `policy` on one sandbox. `uid` is the uid its commands
+    /// run as (the sandbox's in host mode, the `DedicatedUser`'s in dedicated
+    /// mode), None when they run as the server's own user.
     /// `sandboxes` is how many sandboxes the server may hold (see `fd_share`).
     pub fn new(policy: Arc<Policy>, uid: Option<u32>, sandboxes: usize) -> Result<Network, String> {
         if !policy.needs_supervisor() {
@@ -649,23 +650,24 @@ fn recv_fd(sock: RawFd) -> std::io::Result<OwnedFd> {
 // - The sandbox cannot stop it, because it is not in the sandbox. It has no
 //   process of its own to signal, and it shares no process group with a
 //   command: a timeout or a kill ends the command and nothing else. What
-//   protects it is what protects the server. In host mode, another uid: a
-//   sandbox cannot signal the server (`kill -1` included), trace it, change
-//   its limits or its scheduling, or open its memory or its descriptors. In
-//   dedicated mode commands run as the server's user, so the uid protects
-//   nothing: there the server is out of reach because it is not dumpable (no
-//   /proc/<pid>/mem, no descriptor taken without CAP_SYS_PTRACE; the filter
-//   refuses ptrace itself) and, as pid 1 of its container, ignores the
-//   signals sent from inside. Root in a dedicated sandbox can still bring the
-//   whole server down (`prlimit`, or a signal where the server is not pid 1).
-//   That ends the sandbox, it does not open it: however the listeners end up
+//   protects it is what protects the server: another uid (a pooled sandbox's,
+//   or the `DedicatedUser`'s). A sandbox cannot signal the server (`kill -1`
+//   included), trace it, change its limits or its scheduling, or open its
+//   memory or its descriptors. A dedicated server that is not root shares its
+//   uid with its commands, so the uid protects nothing: there the server is
+//   out of reach because it is not dumpable (no /proc/<pid>/mem, no
+//   descriptor taken without CAP_SYS_PTRACE; the filter refuses ptrace
+//   itself) and, as pid 1 of its container, ignores the signals sent from
+//   inside. Such a sandbox can still bring the whole server down (`prlimit`,
+//   or a signal where the server is not pid 1). That ends the sandbox, it
+//   does not open it: however the listeners end up
 //   closed (a deleted sandbox, a server that exits or restarts), the kernel
 //   fails the calls nobody answers with ENOSYS.
 // - It reads the arguments of `connect()` from /proc/<pid>/mem. The kernel
 //   allows that to the caller's own user, and under Yama to an ancestor of the
 //   caller. The server is that ancestor: orphans re-parent to it (see
-//   `exec::spawn_orphan_reaper`). In host mode the supervisor's threads take
-//   the sandbox's uid and gid as *filesystem* ids, which is what the check
+//   `exec::spawn_orphan_reaper`). The supervisor's threads take the uid and
+//   gid its commands run as as *filesystem* ids, which is what the check
 //   compares, and so they can read that sandbox. Without CAP_SYS_PTRACE (as
 //   on Jobs), they can read no other: changing the filesystem uid drops the
 //   filesystem capabilities, not CAP_SYS_PTRACE. Their real, effective and

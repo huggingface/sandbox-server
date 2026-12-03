@@ -13,7 +13,9 @@ injects it at job startup and talks to it through the Jobs proxy
 The same binary serves both:
 
 - **Dedicated mode** — one job *is* one sandbox. Operations hit `/v1/exec`, `/v1/processes`,
-  `/v1/files/*` directly. Full VM isolation; used for GPU / untrusted workloads.
+  `/v1/files/*` directly. Full VM isolation; used for GPU / untrusted workloads. Commands and
+  file operations run as an unprivileged user, not as the server's root (see
+  [Dedicated mode user](#dedicated-mode-user)).
 - **Host mode** — one job hosts *many* lightweight sandboxes (`huggingface_hub.SandboxPool`).
   A sandbox is a dedicated uid + a private `0700` home + a per-sandbox **Landlock LSM**
   ruleset, created server-side in ~1ms. Operations are scoped under `/v1/sandboxes/{id}/*`
@@ -43,7 +45,7 @@ ABI-6 abstract-socket scoping).
 
 ```
 GET  /health   no auth → {"status","protocol"}   with a valid token → adds version,
-                       uptime_ms, sandboxes, mode, auth, landlock{abi,features}, network
+                       uptime_ms, sandboxes, mode, auth, landlock{abi,features}, network, user
 POST /v1/exec        {cmd, shell?, env?, cwd?, timeout?, stdin?, background?, tag?}
                      foreground → NDJSON stream: start / stdout / stderr / ping / exit
                      background → {"id", "pid", "tag"}
@@ -107,16 +109,16 @@ Dedicated mode reads it from `SBX_NETWORK`. In host mode, pass `network` to `POS
 
 How it works (`src/network.rs`). Both layers are inherited by every descendant and cannot be removed, even by root in the sandbox:
 
-- A **seccomp filter** allows `AF_UNIX` and `AF_NETLINK` sockets, and TCP over IPv4/IPv6. It refuses UDP (so DNS too), ICMP, raw and packet sockets, any other family, TCP Fast Open, io_uring, `ptrace`, `process_vm_writev` and `pidfd_getfd`.
+- A **seccomp filter** allows `AF_UNIX` and `AF_NETLINK` sockets, and TCP over IPv4/IPv6. It refuses UDP (so DNS too), ICMP, raw and packet sockets, any other family, TCP Fast Open, IP source routing (`IP_OPTIONS` and IPv6 routing headers, which send packets to another host than the checked destination), io_uring, `ptrace`, `process_vm_writev` and `pidfd_getfd`.
 - A **Landlock** ruleset (ABI 4) refuses every TCP `connect()`, loopback included. Binding and listening still work, so the port proxy keeps working.
 - With an allowlist, each sandbox has one **connect supervisor** for as long as it exists (in dedicated mode, the server has one, for as long as it runs). It is a few threads of the server, not a process of the sandbox. The filter sends it the IP `socket()`, `connect()` and `listen()` calls of every process of the sandbox: the commands the server starts and all their descendants, whether or not they outlive their command (`server &`, `setsid`, a tmux server, a daemon). They are all handled the same way. The supervisor creates each IP socket and installs it as the result of `socket()`, keeping a handle on it. On `connect()`, it checks the destination and connects that handle, which is the sandbox's own socket, to the address it checked. epoll registrations, duplicated descriptors and socket options keep working, and changing the address in memory after the check has no effect.
-- The sandbox cannot kill, stop or tamper with its supervisor. There is no supervisor process to signal, and the supervisor is in no command's process group: a timeout or a kill ends the command and nothing else. In host mode the server runs as root and each sandbox as its own user, so sandboxed code cannot signal the server (`kill -1` included), trace it, change its limits or priority, or open its memory or its descriptors. The supervisor's threads take the sandbox's uid as their *filesystem* uid only: that lets them read the `connect()` arguments of that sandbox (and, without `CAP_SYS_PTRACE` as on Jobs, of no other), and gives the sandbox nothing over them. Dedicated mode is weaker here, see the limits below. If a supervisor does go away (its sandbox is deleted, the server exits or restarts), the kernel fails the calls it would have answered with `ENOSYS`: a policy fails closed, never open.
+- The sandbox cannot kill, stop or tamper with its supervisor. There is no supervisor process to signal, and the supervisor is in no command's process group: a timeout or a kill ends the command and nothing else. The server runs as root and each sandbox as its own user (a pooled sandbox's, or the [dedicated mode user](#dedicated-mode-user)), so sandboxed code cannot signal the server (`kill -1` included), trace it, change its limits or priority, or open its memory or its descriptors. The supervisor's threads take the sandbox's uid as their *filesystem* uid only: that lets them read the `connect()` arguments of that sandbox (and, without `CAP_SYS_PTRACE` as on Jobs, of no other), and gives the sandbox nothing over them. A dedicated server that is not root is weaker here, see the limits below. If a supervisor does go away (its sandbox is deleted, the server exits or restarts), the kernel fails the calls it would have answered with `ENOSYS`: a policy fails closed, never open.
 - A supervisor spends the server's resources, not the sandbox's, so each one is bounded and has its own threads: one sandbox cannot starve the server or another sandbox. It answers at most 64 socket calls at a time (`socket()`, `connect()` and `listen()`, unix sockets included); past that they fail with `EAGAIN`. It holds a share of the server's file descriptors: one per command that still has a running process, and one per socket that is not connected yet, each up to a quarter of the server's `ulimit -n`, divided by `SBX_CAPACITY` in host mode (and at most 16384); past that, a new command is refused before it starts and `socket()` fails with `EMFILE`. To have room for them, the server raises its own soft `ulimit -n` to the hard limit (commands still start with the limit they had), and it says so in its log when the share is small. A blocking `connect()` stops waiting as soon as the caller is gone, and a supervisor's threads end with its sandbox.
 - Allowlisted hostnames are resolved once by the server and pinned in `/etc/hosts`. The sandbox resolves them without DNS, to exactly the addresses that were allowed.
 
 Limits:
 
-- In dedicated mode, commands run as the server's user (root), so the user id does not keep them away from the server, and the supervisor is as protected as the server is. The server is not dumpable: without `CAP_SYS_PTRACE` (which Jobs do not grant), sandboxed code cannot trace it, open its memory or take its descriptors. As pid 1 of its container, it ignores the signals sent from inside. Root in the sandbox can still bring the whole server down (by lowering its resource limits, or with a signal where the server is not pid 1). That ends the sandbox: no API, no new command, and `ENOSYS` for the socket calls of whatever is left. It does not open the network.
+- A dedicated server that does not run as root runs commands as its own user, so the user id does not keep them away from the server, and the supervisor is as protected as the server is. The server is not dumpable: without `CAP_SYS_PTRACE` (which Jobs do not grant), sandboxed code cannot trace it, open its memory or take its descriptors. As pid 1 of its container, it ignores the signals sent from inside. The sandbox can still bring the whole server down (by lowering its resource limits, or with a signal where the server is not pid 1). That ends the sandbox: no API, no new command, and `ENOSYS` for the socket calls of whatever is left. It does not open the network.
 - With an allowlist, the supervisor holds a handle on a socket until it connects, listens or is closed. It notices a non-blocking `connect()` that completed within a second, and a close within about 3 seconds. Until then the socket counts against the sandbox's share of unconnected sockets (a tight loop of failed connects can reach it), and a socket the sandbox closed keeps its local port: code that picks a free port by binding port 0, closing the socket and binding the port again can fail with `EADDRINUSE`. A connection closed before its non-blocking `connect()` completed can also be shut down late.
 - With an allowlist, a process that runs as another user than the command, or that makes itself non-dumpable, cannot connect: the supervisor cannot read its `connect()` arguments without `CAP_SYS_PTRACE`. This affects programs that drop privileges (`apt-get` downloads as `_apt`: pass `-o APT::Sandbox::User=root`), `su`, `gosu`, and agents such as `ssh-agent`. With `kernel.yama.ptrace_scope` at 3, or at 2 when the server lacks `CAP_SYS_PTRACE` (as on Jobs), it affects every process: nothing connects.
 - An allowlist holds at most 1024 rules, counting every address its hostnames resolve to.
@@ -127,9 +129,8 @@ Limits:
 
 ## Security model
 
-The dedicated routes (`/v1/exec`, `/v1/files/*`, `/v1/processes`, `/v1/proxy`) act with the
-server's own privileges — root, unconfined, in the host's environment — so they exist **only**
-in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
+The dedicated routes (`/v1/exec`, `/v1/files/*`, `/v1/processes`, `/v1/proxy`) act
+unconfined, in the host's environment, as the job's one sandbox user — so they exist **only** in dedicated mode, where the job *is* the sandbox. Host mode serves only `/v1/sandboxes*`,
 whose exec handlers drop to the sandbox uid and apply Landlock. File and proxy handlers
 remain privileged and use descriptor-relative paths. The two surfaces are
 mutually exclusive; the wrong one for the current mode answers 404.
@@ -142,6 +143,33 @@ Two layers when running on HF Jobs:
    reconnection is stateless and the HF token itself never enters the sandbox.
 
 In dedicated mode the job *is* the sandbox, so `SBX_TOKEN` is already scoped to it.
+
+### Dedicated mode user
+
+The server runs as root, and commands used to as well. Root in a container can still take the
+server down: lower its limits (`prlimit`), signal it, change its OOM score. So in dedicated
+mode, commands run as a user of their own, picked like a pooled sandbox's (uid ≥ 20000, gid the
+same, no supplementary group, no capability, `NO_NEW_PRIVS`). They can't signal, trace,
+re-limit or renice the server, nor read its memory, descriptors or `/proc/<pid>/environ` (where
+the token stays). Unlike a pooled sandbox, they keep the job's environment, with no Landlock
+domain and no rlimits: the boundary with the outside is still the VM.
+
+- `HOME` is `/sbx/home` (`0700`, owned by that user), with `~/.local/bin` first on `PATH`;
+  `USER` and `LOGNAME` are `sandbox`. No passwd entry names the uid (`whoami` fails).
+- Commands start in the image's `WORKDIR`, like `docker run --user`, unless it is `/` or a
+  directory the user can't enter: then in `HOME`. Relative file API paths resolve from there.
+- The file API acts as that user too (its threads take the user's filesystem ids): files it
+  creates belong to the user, and it can't read or write what the user can't, also through a
+  symlink the sandbox planted.
+- Authenticated `/health` reports `user: {uid, home}`, or `null` when commands run as the server's user.
+
+What changes for workloads: `pip install` falls back to a `--user` install (or use a venv);
+writing to root-owned paths (`/usr`, `/opt`, `/root`, an image's root-owned `WORKDIR`, a volume
+not writable by others) fails, and so do `apt-get install`, `sudo` and ports below 1024 where
+the kernel keeps them privileged. There is no opt-out. A server that does
+not run as root runs commands as its own user, as before. The server refuses to start, rather
+than run commands as root, if it lacks `CAP_SETUID`, `CAP_SETGID` or `CAP_KILL` (the Docker
+default has them) or cannot create the home.
 
 In host mode there are two kinds of credential:
 

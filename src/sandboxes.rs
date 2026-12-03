@@ -578,6 +578,8 @@ pub fn pre_exec_isolation(entry: &SandboxEntry) -> impl FnMut() -> std::io::Resu
     }
 }
 
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Base environment for sandboxed processes (the parent env is never inherited:
 /// it may contain job secrets that belong to the host, not the sandboxes).
 pub fn base_env(entry: &SandboxEntry) -> Vec<(String, String)> {
@@ -585,10 +587,7 @@ pub fn base_env(entry: &SandboxEntry) -> Vec<(String, String)> {
         // `~/.local/bin` first: a Landlock-confined sandbox can't write to the system
         // site (/usr is read-only), so `pip install` falls back to a `--user` install
         // there — its console scripts (uvicorn, ...) must be on PATH to be runnable.
-        (
-            "PATH".to_string(),
-            format!("{}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", entry.home),
-        ),
+        ("PATH".to_string(), format!("{}/.local/bin:{DEFAULT_PATH}", entry.home)),
         ("HOME".to_string(), entry.home.clone()),
         ("TMPDIR".to_string(), format!("{}/.tmp", entry.home)),
         ("USER".to_string(), format!("sbx-{}", entry.id)),
@@ -599,6 +598,120 @@ pub fn base_env(entry: &SandboxEntry) -> Vec<(String, String)> {
     ];
     env.extend(entry.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     env
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated mode: the job's one sandbox
+// ---------------------------------------------------------------------------
+
+const DEDICATED_HOME: &str = "/sbx/home";
+
+// What the server needs to run commands as another user and still end them.
+const CAP_KILL: u32 = 5;
+const CAP_SETGID: u32 = 6;
+const CAP_SETUID: u32 = 7;
+
+/// Dedicated mode: the unprivileged user that commands and the file routes act as.
+///
+/// The job is one sandbox, and its commands used to run as root, the server's
+/// own user. Inside a container only the uid keeps two processes apart: root
+/// could lower the server's limits (`prlimit`), signal it where it is not pid
+/// 1, change its scheduling or its OOM score. So the job's one sandbox gets a
+/// uid of its own, from the same range and by the same drop as a pooled one
+/// (uid, gid, no supplementary group, NO_NEW_PRIVS). Unlike a pooled sandbox it
+/// keeps the job's environment, and gets no Landlock domain and no rlimits: its
+/// boundary with the outside is the VM.
+pub struct DedicatedUser {
+    pub uid: u32,
+    pub home: String,
+    /// What its commands get on top of the server's environment.
+    pub env: Vec<(String, String)>,
+}
+
+impl DedicatedUser {
+    /// Pick the uid and hand it a home. Called once at startup, by a server
+    /// that runs as root. An error means commands cannot run as that user.
+    pub fn create() -> std::io::Result<Self> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let held = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+        let held = held.and_then(|v| u64::from_str_radix(v.trim(), 16).ok());
+        // Checked now: without the first two every command would fail to
+        // start, and without CAP_KILL a timeout or a kill would do nothing.
+        if [CAP_SETUID, CAP_SETGID, CAP_KILL].iter().any(|cap| held.unwrap_or(0) & (1 << cap) == 0) {
+            return Err(std::io::Error::other("the server needs CAP_SETUID, CAP_SETGID and CAP_KILL"));
+        }
+        let Some(uid) = UidPool::with_reserved(&uids_already_in_use()).take() else {
+            return Err(std::io::Error::other("no free uid"));
+        };
+        // HOME as the image set it is root's, which this user cannot enter.
+        std::fs::create_dir_all(DEDICATED_HOME)?;
+        std::fs::set_permissions(DEDICATED_HOME, std::fs::Permissions::from_mode(0o700))?;
+        // Also fails (EINVAL) for a uid the container's user namespace does not map.
+        std::os::unix::fs::chown(DEDICATED_HOME, Some(uid), Some(uid))?;
+        let path = std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
+        let env = [
+            // `~/.local/bin` first: `pip install` falls back to a `--user` install
+            // for a user who cannot write to the system site.
+            ("PATH", format!("{DEDICATED_HOME}/.local/bin:{path}")),
+            ("HOME", DEDICATED_HOME.to_string()),
+            // No passwd entry names this uid, so tools that ask for a name need these.
+            ("USER", "sandbox".to_string()),
+            ("LOGNAME", "sandbox".to_string()),
+        ];
+        let user = Self { uid, home: DEDICATED_HOME.to_string(), env: env.map(|(k, v)| (k.to_string(), v)).to_vec() };
+        // Commands start in the image's WORKDIR, as in a container started
+        // with `--user`, and the file routes resolve relative paths from it.
+        // Unless it is `/` (no WORKDIR: nowhere this user can write) or a
+        // directory this user cannot enter (`/root`): then in its home.
+        let enterable = std::thread::scope(|s| {
+            s.spawn(|| user.take_fs_ids().is_ok() && std::fs::metadata(".").is_ok()).join().unwrap_or(false)
+        });
+        if !enterable || std::env::current_dir()? == Path::new("/") {
+            std::env::set_current_dir(&user.home)?;
+        }
+        Ok(user)
+    }
+
+    /// Make the calling thread act on files as this user: its uid and gid as
+    /// *filesystem* ids, and no supplementary group. The kernel then takes the
+    /// file capabilities (CAP_DAC_OVERRIDE, CAP_CHOWN, ...) out of the thread's
+    /// effective set.
+    ///
+    /// The threads that serve requests call it, so the file routes create
+    /// files this user owns and reach nothing it could not reach itself: not a
+    /// root-only file, not `/proc/<server>/environ` (the token), whether named
+    /// directly or through a symlink planted by the sandbox. Only the
+    /// filesystem ids: with the server's real, effective and saved ids, the
+    /// thread stays out of reach of the sandbox's signals and of its ptrace,
+    /// and can still drop to the user to start a command, and kill it.
+    pub fn take_fs_ids(&self) -> std::io::Result<()> {
+        let id = self.uid as libc::c_long;
+        unsafe {
+            // Raw syscalls: they change the calling thread alone.
+            if libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::syscall(libc::SYS_setfsgid, id);
+            libc::syscall(libc::SYS_setfsuid, id);
+            // Neither call reports an error: both return the previous id, so ask again.
+            if libc::syscall(libc::SYS_setfsgid, id) != id || libc::syscall(libc::SYS_setfsuid, id) != id {
+                return Err(std::io::Error::other(format!("cannot take the filesystem ids of uid {}", self.uid)));
+            }
+            // Changing them resets the process's dumpable flag to the system
+            // default (fs.suid_dumpable). The server is never dumpable (see main).
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+        Ok(())
+    }
+}
+
+/// Applied to a dedicated-mode command between fork and exec: setuid binaries
+/// (`su`, `sudo`, ...) and file capabilities must not give root back.
+pub fn no_new_privs() -> std::io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

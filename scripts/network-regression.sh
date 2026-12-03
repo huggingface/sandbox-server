@@ -93,6 +93,14 @@ try:
             time.sleep(0.05)
             os.kill(flipper, signal.SIGKILL); os.waitpid(flipper, 0)
         time.sleep(600)
+    elif kind == "srcroute":  # loose source route via another host (IPv4 LSRR)
+        socket.socket().setsockopt(socket.IPPROTO_IP, socket.IP_OPTIONS, bytes([131, 7, 4, 10, 0, 2, 2, 0]))
+    elif kind == "rthdr":  # IPv6 segment routing header via another host
+        srh = bytes([0, 2, 4, 0, 0, 0, 0, 0]) + socket.inet_pton(socket.AF_INET6, "fd00::2")
+        socket.socket(socket.AF_INET6).setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RTHDR, srh)
+    elif kind == "rthdr0":  # RFC 2292 type 0 routing header: no type check, no privilege
+        rh0 = bytes([0, 2, 0, 1, 0, 0, 0, 0]) + socket.inet_pton(socket.AF_INET6, "fd00::2")
+        socket.socket(socket.AF_INET6).setsockopt(socket.IPPROTO_IPV6, 5, rh0)  # IPV6_2292RTHDR
     elif kind == "udp":
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("1.1.1.1", 53))
     elif kind == "raw":
@@ -252,6 +260,9 @@ expect "another port is refused" "err EACCES" "$(probe /v1 $TOKEN tcp 127.0.0.1 
 expect "an allowed hostname resolves and connects" "ok" "$(probe /v1 $TOKEN http https://huggingface.co/api/models?limit=1)"
 expect "any other host is refused" "err*" "$(probe /v1 $TOKEN http https://example.com)"
 expect "udp stays refused" "err EACCES" "$(probe /v1 $TOKEN udp)"
+expect "an IPv4 source route is refused, even to root" "err EPERM" "$(probe /v1 $TOKEN srcroute)"
+expect "an IPv6 routing header is refused, even to root" "err EPERM" "$(probe /v1 $TOKEN rthdr)"
+expect "the allowed service is still reachable" "ok" "$(probe /v1 $TOKEN tcp 127.0.0.1 18080)"
 expect "epoll registered before connect() sees it complete" "ok" "$(probe /v1 $TOKEN epoll 127.0.0.1 18080)"
 expect "dup'd descriptors share the connection, EISCONN works" "ok" "$(probe /v1 $TOKEN dup 127.0.0.1 18080)"
 before=$(threads)
@@ -300,23 +311,24 @@ expect "the server keeps no thread once they are gone" "$before" "$(until_is "$b
 expect "nor any descriptor (listeners, sockets)" "$fds_before" "$(until_is "$fds_before" fds)"
 stop
 
-say "dedicated, allowlist: a sandbox that takes the server down only cuts itself off"
-# Commands run as the server's user here, and in this script the server is not
-# pid 1: root in the sandbox can kill it. Whatever it leaves behind must then
-# be refused everything, the allowlist included: nobody answers its calls.
+say "dedicated, allowlist: a server that goes away only cuts its sandbox off"
+# Commands run as their own user and cannot kill the server (see
+# process-supervision-regression.sh), but a server can still exit or crash.
+# Whatever the sandbox leaves behind must then be refused everything, the
+# allowlist included: nobody answers its calls.
 start SBX_NETWORK='{"allow":["127.0.0.1:18080"]}'
 rm -f /tmp/sbx-left-allowed /tmp/sbx-left-refused
 probe /v1 $TOKEN detach /tmp/sbx-left-allowed after "$server" tcp 127.0.0.1 18080 >/dev/null
 probe /v1 $TOKEN detach /tmp/sbx-left-refused after "$server" tcp 127.0.0.1 18081 >/dev/null
-probe /v1 $TOKEN kill "$server" 9 >/dev/null
+kill -9 "$server"
 wait "$server" 2>/dev/null || true
-kill -0 "$server" 2>/dev/null && fail "the server survived" || pass "(the sandbox killed the server)"
 expect "what is left cannot reach the allowlist any more" "err ENOSYS" "$(wait_for /tmp/sbx-left-allowed)"
 expect "nor anything else" "err ENOSYS" "$(wait_for /tmp/sbx-left-refused)"
 
 say "dedicated, allowlist: as pid 1, the server ignores the sandbox's signals"
-# How the server runs in a Job: pid 1 of its pid namespace. Root in the sandbox
-# has the server's uid, but cannot kill or stop an init from inside.
+# How the server runs in a Job: pid 1 of its pid namespace. Commands run as
+# another user anyway; a server that is not root would share its uid with
+# them, and as an init it still ignores their signals.
 if unshare --pid --fork --mount-proc true 2>/dev/null; then
     env SBX_PORT=$PORT SBX_TOKEN=$TOKEN SBX_NETWORK='{"allow":["127.0.0.1:18080"]}' \
         unshare --pid --fork --mount-proc "$BIN" >/tmp/net.log 2>&1 &
@@ -360,9 +372,11 @@ expect "once they are gone, commands start again" "ok" "$(eventually probe /v1 $
 stop
 BIN=$BIN_SAVED
 
-say "dedicated, allowlist: root in the sandbox replaces the server binary"
-# The supervisor is the running server. It must never be a program started
-# from the server's path, which root in the sandbox can replace.
+say "dedicated, allowlist: the sandbox cannot replace the server binary"
+# The supervisor runs without the sandbox's restrictions: it must never be
+# whatever file sits at the server's path when the next command starts.
+# Commands run as an unprivileged user, so the attempt fails; the supervisor
+# is part of the server anyway, never exec'd from that path.
 cp "$BIN" /tmp/sbx-server-copy
 BIN_SAVED=$BIN BIN=/tmp/sbx-server-copy
 start SBX_NETWORK='{"allow":["127.0.0.1:18080"]}'
@@ -374,7 +388,7 @@ EOF2
 chmod 755 /usr/local/bin/sbxswap
 curl -s -m 30 -H "X-Sandbox-Token: $TOKEN" -X POST "$U/v1/exec" \
     -d '{"cmd":["/usr/local/bin/sbxswap","/tmp/sbx-server-copy"]}' >/dev/null
-head -c 9 /tmp/sbx-server-copy | grep -q '^#!/bin/sh' && pass "(the sandbox replaced the binary)" || fail "replacement did not happen"
+cmp -s "$BIN_SAVED" /tmp/sbx-server-copy && pass "the binary is unchanged" || fail "the sandbox replaced the server binary"
 expect "the next command is still supervised" "err EACCES" "$(probe /v1 $TOKEN tcp 127.0.0.1 18081)"
 stop
 BIN=$BIN_SAVED
@@ -403,6 +417,8 @@ expect "allowlisted sandbox reaches its service" "ok" \
     "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" tcp 127.0.0.1 18080)"
 expect "allowlisted sandbox is refused elsewhere" "err EACCES" \
     "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" tcp 127.0.0.1 18081)"
+expect "allowlisted sandbox: an IPv6 routing header is refused" "err EPERM" \
+    "$(probe /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")" rthdr)"
 expect "allowlisted sandbox: a missing program is a spawn error" \
     "*failed to spawn '/no/such/program': No such file or directory*400" \
     "$(missing /v1/sandboxes/$(id "$allow_box") "$(tok "$allow_box")")"
