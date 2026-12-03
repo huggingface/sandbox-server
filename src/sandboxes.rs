@@ -662,11 +662,14 @@ impl DedicatedUser {
         // Commands start in the image's WORKDIR, as in a container started
         // with `--user`, and the file routes resolve relative paths from it.
         // Unless it is `/` (no WORKDIR: nowhere this user can write) or a
-        // directory this user cannot enter (`/root`): then in its home.
+        // directory this user cannot enter (`/root`, or one below it): then in
+        // its home. Checked by its absolute path, which needs every parent to
+        // be searchable too, as the user's own `cd` and `pwd`-relative lookups do.
+        let cwd = std::env::current_dir()?;
         let enterable = std::thread::scope(|s| {
-            s.spawn(|| user.take_fs_ids().is_ok() && std::fs::metadata(".").is_ok()).join().unwrap_or(false)
+            s.spawn(|| user.take_fs_ids().is_ok() && std::fs::metadata(&cwd).is_ok()).join().unwrap_or(false)
         });
-        if !enterable || std::env::current_dir()? == Path::new("/") {
+        if !enterable || cwd == Path::new("/") {
             std::env::set_current_dir(&user.home)?;
         }
         Ok(user)

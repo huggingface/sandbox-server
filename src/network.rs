@@ -14,9 +14,10 @@
 //!   `AF_INET6` are allowed for TCP only, so UDP, ICMP, raw sockets, SCTP and
 //!   every other family (packet, vsock, ...) are refused. It also refuses TCP
 //!   Fast Open (a `sendto` that connects without calling `connect`), io_uring
-//!   (it issues socket calls without going through seccomp), and the syscalls
-//!   that let a process act through another one (`ptrace`,
-//!   `process_vm_writev`, `pidfd_getfd`).
+//!   (it issues socket calls without going through seccomp), IP source routing
+//!   (`IP_OPTIONS`, IPv6 routing headers: they send packets elsewhere than the
+//!   checked destination), and the syscalls that let a process act through
+//!   another one (`ptrace`, `process_vm_writev`, `pidfd_getfd`).
 //! - A **Landlock** ruleset that handles `CONNECT_TCP` with no rule, so the
 //!   sandbox cannot connect any TCP socket itself, loopback included. Binding
 //!   and listening stay allowed, so the port proxy still reaches servers that
@@ -384,6 +385,7 @@ fn build_filter(supervised: bool) -> Vec<libc::sock_filter> {
         .jump(BPF_JEQ_K, nr(libc::SYS_sendto), L("arg3_flags"), Next)
         .jump(BPF_JEQ_K, nr(libc::SYS_sendmmsg), L("arg3_flags"), Next)
         .jump(BPF_JEQ_K, nr(libc::SYS_sendmsg), L("arg2_flags"), Next)
+        .jump(BPF_JEQ_K, nr(libc::SYS_setsockopt), L("setsockopt"), Next)
         .jump(BPF_JEQ_K, nr(libc::SYS_io_uring_setup), L("enosys"), Next)
         .jump(BPF_JEQ_K, nr(libc::SYS_ptrace), L("deny"), Next)
         .jump(BPF_JEQ_K, nr(libc::SYS_process_vm_writev), L("deny"), Next)
@@ -410,6 +412,23 @@ fn build_filter(supervised: bool) -> Vec<libc::sock_filter> {
         L("allow"),
         L("eacces"),
     );
+
+    // setsockopt(fd, level, optname, ...): source routing (IPv4 LSRR/SSRR
+    // options, IPv6 routing headers) sends the packets of a connection to
+    // another host than the destination the supervisor checked.
+    a.label("setsockopt")
+        .stmt(BPF_LD_W_ABS, data_arg(1))
+        .jump(BPF_JEQ_K, libc::IPPROTO_IP as u32, L("ip_opt"), Next)
+        .jump(BPF_JEQ_K, libc::IPPROTO_IPV6 as u32, L("ipv6_opt"), L("allow"))
+        .label("ip_opt")
+        .stmt(BPF_LD_W_ABS, data_arg(2))
+        .jump(BPF_JEQ_K, libc::IP_OPTIONS as u32, L("deny"), L("allow"))
+        .label("ipv6_opt")
+        .stmt(BPF_LD_W_ABS, data_arg(2))
+        .jump(BPF_JEQ_K, libc::IPV6_RTHDR as u32, L("deny"), Next)
+        .jump(BPF_JEQ_K, libc::IPV6_2292RTHDR as u32, L("deny"), Next)
+        // Sets sticky options from cmsgs, a routing header included.
+        .jump(BPF_JEQ_K, libc::IPV6_2292PKTOPTIONS as u32, L("deny"), L("allow"));
 
     // Without an allowlist, Landlock alone refuses every TCP connect.
     a.label("supervised").ret(if supervised { RET_USER_NOTIF } else { RET_ALLOW });
@@ -1559,6 +1578,49 @@ mod tests {
             let prog = build_filter(notify);
             assert!(prog.len() < 64);
             assert_eq!(prog.last().unwrap().code, BPF_RET_K);
+        }
+    }
+
+    #[test]
+    fn the_filter_refuses_source_routing() {
+        // Installed for real in a child: the setsockopt calls that set a source
+        // route fail with EPERM, other options keep working.
+        let filter = build_filter(false);
+        let lsrr = [131u8, 7, 4, 10, 0, 2, 2, 0];
+        let srh = [0u8, 2, 4, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let cases: [(libc::c_int, libc::c_int, libc::c_int, &[u8], libc::c_int); 6] = [
+            (libc::AF_INET, libc::IPPROTO_IP, libc::IP_OPTIONS, &lsrr, libc::EPERM),
+            (libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_RTHDR, &srh, libc::EPERM),
+            (libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_2292RTHDR, &srh, libc::EPERM),
+            (libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_2292PKTOPTIONS, &[], libc::EPERM),
+            (libc::AF_INET, libc::IPPROTO_IP, libc::IP_TOS, &[0x10, 0, 0, 0], 0),
+            (libc::AF_INET6, libc::IPPROTO_TCP, libc::TCP_NODELAY, &[1, 0, 0, 0], 0),
+        ];
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                // No allocation in the child: exit with the index of the first case that failed.
+                let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr() as *mut _ };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0
+                {
+                    libc::_exit(100);
+                }
+                for (i, &(family, level, name, value, expected)) in cases.iter().enumerate() {
+                    let fd = libc::socket(family, libc::SOCK_STREAM, 0);
+                    let rc = libc::setsockopt(fd, level, name, value.as_ptr().cast(), value.len() as libc::socklen_t);
+                    let got = if rc == 0 { 0 } else { *libc::__errno_location() };
+                    if fd < 0 || got != expected {
+                        libc::_exit(1 + i as i32);
+                    }
+                }
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 0, "1 + index of the failing case, or 100: no filter");
         }
     }
 
