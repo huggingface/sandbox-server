@@ -155,7 +155,7 @@ the token stays). Unlike a pooled sandbox, they keep the job's environment, with
 domain and no rlimits: the boundary with the outside is still the VM.
 
 - `HOME` is `/sbx/home` (`0700`, owned by that user), with `~/.local/bin` first on `PATH`;
-  `USER` and `LOGNAME` are `sandbox`. No passwd entry names the uid (`whoami` fails).
+  `USER` and `LOGNAME` are `sandbox`.
 - Commands start in the image's `WORKDIR`, like `docker run --user`, unless it is `/` or a
   directory the user can't enter: then in `HOME`. Relative file API paths resolve from there.
 - The file API acts as that user too (its threads take the user's filesystem ids): files it
@@ -163,10 +163,19 @@ domain and no rlimits: the boundary with the outside is still the VM.
   symlink the sandbox planted.
 - Authenticated `/health` reports `user: {uid, home}`, or `null` when commands run as the server's user.
 
-What changes for workloads: `pip install` falls back to a `--user` install (or use a venv);
-writing to root-owned paths (`/usr`, `/opt`, `/root`, an image's root-owned `WORKDIR`, a volume
-not writable by others) fails, and so do `apt-get install`, `sudo` and ports below 1024 where
-the kernel keeps them privileged. There is no opt-out. A server that does
+Images are built to be used as root, so at startup the server gives that user the image's files
+(`src/rootfs.rs`). It can then write to `/usr`, `/opt`, `/root` or a root-owned `WORKDIR`, and
+install system packages:
+
+- Mounts keep their owner (volumes, `/etc/hosts`, `/etc/resolv.conf`), and so do files over
+  256 MB: they can be read and replaced, not modified in place. Changing an owner copies the
+  file, so this takes 1-3 s for common images, 10-20 s for the largest, and stops after 60 s.
+- `apt-get` and `dpkg` run under `fakeroot`, downloaded from the image's distribution on first
+  use, since maintainer scripts insist on uid 0. `sudo cmd` just runs `cmd`.
+- It only happens when the server is pid 1, as in a Job: elsewhere `/` may be a real machine's.
+
+What still needs root fails: `chown` to another user, `su`, `sudo -u`, and daemons that switch
+users (`sshd` logins, `postfix`). There is no opt-out. A server that does
 not run as root runs commands as its own user, as before. The server refuses to start, rather
 than run commands as root, if it lacks `CAP_SETUID`, `CAP_SETGID` or `CAP_KILL` (the Docker
 default has them) or cannot create the home.
