@@ -1,0 +1,25 @@
+#!/bin/sh
+# sbx-server: stands in for sudo. There is no root to become here, and the
+# sandbox user already owns the system files: run the command as is.
+die() { echo "sudo (sbx): $1" >&2; exit 1; }
+shell=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break ;;
+    -u|--user) [ "${2:-}" = root ] || [ "${2:-}" = "#0" ] || die "cannot switch to user '${2:-}' in a sandbox"; shift 2 ;;
+    -uroot|--user=root) shift ;;
+    -u*|--user=*) die "cannot switch user in a sandbox ($1)" ;;
+    -g|--group|-p|--prompt|-C|--close-from|-h|--host) [ $# -ge 2 ] || die "$1 needs a value"; shift 2 ;;
+    -D|--chdir) cd "${2:-}" || exit 1; shift 2 ;;
+    -i|-s|--login|--shell) shell=1; shift ;;
+    -v|-k|-K|-l|--validate|--reset-timestamp|--remove-timestamp|--list) exit 0 ;;
+    -*) shift ;; # -E, -n, -H, -S, ...: nothing to do
+    *) break ;;
+  esac
+done
+if [ -n "$shell" ]; then
+  [ $# -eq 0 ] && exec "${SHELL:-/bin/sh}"
+  exec "${SHELL:-/bin/sh}" -c "$*"
+fi
+[ $# -gt 0 ] || die "no command given"
+exec env "$@" # env, for `sudo VAR=value command`

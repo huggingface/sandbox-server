@@ -5,6 +5,7 @@ mod http;
 mod landlock;
 mod network;
 mod proxy;
+mod rootfs;
 mod sandboxes;
 
 use std::collections::HashMap;
@@ -490,6 +491,9 @@ fn main() {
     // a kernel that cannot deliver them, rather than silently dropping them.
     let min_abi: i32 = env_number("SBX_MIN_LANDLOCK_ABI", landlock::FULL_ABI);
 
+    // Before the dedicated user exists: it reserves the uids the image uses.
+    let sandboxes = sandboxes::SandboxRegistry::new(capacity, allow_unconfined);
+
     // Dedicated mode: commands and the file routes act as an unprivileged
     // user, not as the server's, so nothing in the sandbox can signal the
     // server, change its limits or read its token (see `DedicatedUser`). There
@@ -561,7 +565,7 @@ fn main() {
         started_at_ms: now_ms(),
         last_activity_ms: AtomicI64::new(now_ms()),
         procs: exec::ProcRegistry::default(),
-        sandboxes: sandboxes::SandboxRegistry::new(capacity, allow_unconfined),
+        sandboxes,
         host_mode,
         network,
         user,

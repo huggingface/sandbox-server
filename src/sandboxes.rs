@@ -604,7 +604,7 @@ pub fn base_env(entry: &SandboxEntry) -> Vec<(String, String)> {
 // Dedicated mode: the job's one sandbox
 // ---------------------------------------------------------------------------
 
-const DEDICATED_HOME: &str = "/sbx/home";
+pub const DEDICATED_HOME: &str = "/sbx/home";
 
 // What the server needs to run commands as another user and still end them.
 const CAP_KILL: u32 = 5;
@@ -648,20 +648,32 @@ impl DedicatedUser {
         std::fs::set_permissions(DEDICATED_HOME, std::fs::Permissions::from_mode(0o700))?;
         // Also fails (EINVAL) for a uid the container's user namespace does not map.
         std::os::unix::fs::chown(DEDICATED_HOME, Some(uid), Some(uid))?;
+        // As a container's init (as on Jobs), `/` is the image's: hand it over.
+        // Run by hand or in CI it would be the machine's: leave it alone.
+        if std::process::id() == 1 {
+            let started = std::time::Instant::now();
+            match crate::rootfs::hand_over(uid) {
+                Ok(failed) => eprintln!(
+                    "sbx-server: gave the image's files to uid {uid} in {:.1}s ({failed} failed)",
+                    started.elapsed().as_secs_f32()
+                ),
+                Err(e) => eprintln!("sbx-server: could not give all of the image's files to uid {uid}: {e}"),
+            }
+        }
         let path = std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string());
         let env = [
             // `~/.local/bin` first: `pip install` falls back to a `--user` install
             // for a user who cannot write to the system site.
-            ("PATH", format!("{DEDICATED_HOME}/.local/bin:{path}")),
+            ("PATH", format!("{DEDICATED_HOME}/.local/bin:{}:{path}", crate::rootfs::SHIMS_DIR)),
             ("HOME", DEDICATED_HOME.to_string()),
-            // No passwd entry names this uid, so tools that ask for a name need these.
+            // The passwd entry, if any, says the same.
             ("USER", "sandbox".to_string()),
             ("LOGNAME", "sandbox".to_string()),
         ];
         let user = Self { uid, home: DEDICATED_HOME.to_string(), env: env.map(|(k, v)| (k.to_string(), v)).to_vec() };
         // Commands start in the image's WORKDIR, as in a container started
         // with `--user`, and the file routes resolve relative paths from it.
-        // Unless it is `/` (no WORKDIR: nowhere this user can write) or a
+        // Unless it is `/` (no WORKDIR: no place to work in) or a
         // directory this user cannot enter (`/root`, or one below it): then in
         // its home. Checked by its absolute path, which needs every parent to
         // be searchable too, as the user's own `cd` and `pwd`-relative lookups do.

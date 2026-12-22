@@ -1,0 +1,32 @@
+#!/bin/sh
+# sbx-server: runs dpkg under fakeroot, as the sandbox user. The user owns the
+# system files, but dpkg and many maintainer scripts insist on uid 0 and on
+# chown. fakeroot comes from the image's own distribution, on first use.
+real=/usr/bin/dpkg
+root=/sbx/fakeroot
+changes=
+for arg; do
+  case $arg in
+    -i|--install|--unpack|--configure|--triggers-only|-r|--remove|-P|--purge) changes=1 ;;
+  esac
+done
+# Nothing to fake for a query, nor when already under fakeroot.
+if [ -z "$changes" ] || [ -n "${FAKEROOTKEY:-}" ]; then exec "$real" "$@"; fi
+if [ ! -e "$root/ready" ]; then
+  (
+    set -e
+    mkdir -p "$root/debs"
+    cd "$root/debs"
+    apt-get download fakeroot libfakeroot
+    for deb in *.deb; do dpkg-deb -x "$deb" "$root"; done
+    touch "$root/ready"
+  ) >"$root/log" 2>&1 </dev/null
+fi
+PATH=/sbx/dpkg-bin:$PATH
+if [ -e "$root/ready" ]; then
+  for lib in "$root"/usr/lib/*/libfakeroot/libfakeroot-sysv.so; do
+    exec "$root/usr/bin/fakeroot-sysv" --lib "$lib" --faked "$root/usr/bin/faked-sysv" -- "$real" "$@"
+  done
+fi
+echo "dpkg (sbx): fakeroot is not available (see $root/log): packages that need root to configure will fail" >&2
+exec "$real" --force-not-root "$@"
