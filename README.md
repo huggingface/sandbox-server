@@ -202,9 +202,9 @@ sandbox, a real VM) for mutually distrusting code.
   kernel IPC, and readable process-list metadata. GPU isolation is untested in host mode.
 - **The host token remains a management capability.** It can recover every sandbox token;
   keep it private even though it cannot be used directly on scoped routes.
-- **A hijacked proxy connection is authenticated and routed only once**, then bytes are
-  spliced until EOF. A second HTTP request written on that connection reaches the first
-  backend without new routing, depending on the upstream proxy's behaviour.
+- **An upgraded proxy connection is authenticated and routed only once.** Once the backend
+  answers `101 Switching Protocols` (a WebSocket), bytes are spliced until EOF. Any other
+  request is forwarded alone and its connection is closed after the response.
 - **A `setsid` descendant outlives a per-process `kill` or timeout** (it leaves the signalled process
   group). Deleting the sandbox does terminate it — the uid sweep catches what a group kill
   misses.

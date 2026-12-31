@@ -16,10 +16,17 @@
 //!   ANY /v1/proxy/<port>/<path...>                 → dedicated: TCP 127.0.0.1:<port>
 //!   ANY /v1/sandboxes/<id>/proxy/<port>/<path...>  → host: unix socket in the home
 //!
-//! The proxy is deliberately protocol-agnostic: it replays the request head to the
-//! backend and then splices raw bytes in both directions for the life of the
-//! connection. That makes WebSocket upgrades, SSE and plain HTTP all "just work" —
-//! the inner server performs the actual handshake; we only move bytes.
+//! An upgrade request (WebSocket: `Upgrade` plus `Connection: upgrade`) replays the
+//! request head to the backend. Only if the backend answers `101 Switching Protocols`
+//! do we splice raw bytes in both directions for the life of the connection: the inner
+//! server performs the handshake, we only move bytes. Any other answer is relayed as a
+//! single response and the connection is closed, like a plain request.
+//!
+//! Any other request is forwarded alone: its head (with `Connection: close`) and its
+//! `Content-Length` body, while its one response is relayed, then the client connection
+//! is closed. The front door's clients (the Jobs proxy)
+//! reuse connections, so splicing a plain request would hand every later request on
+//! that connection, other endpoints and their auth headers included, to the inner server.
 //!
 //! Because we connect as root to a path the sandbox controls, the host-mode
 //! lookup is descriptor-relative and symlink-refusing, and the peer's uid is
@@ -34,7 +41,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use crate::http::{Request, ResponseWriter};
+use crate::http::{Request, ResponseWriter, BODY_TIMEOUT};
 use crate::sandboxes::SandboxEntry;
 
 /// Conventional location, inside a sandbox home, where the sandbox binds its
@@ -60,6 +67,13 @@ impl Backend {
         let _ = match self {
             Backend::Tcp(s) => s.shutdown(how),
             Backend::Unix(s) => s.shutdown(how),
+        };
+    }
+
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+        let _ = match self {
+            Backend::Tcp(s) => s.set_read_timeout(timeout),
+            Backend::Unix(s) => s.set_read_timeout(timeout),
         };
     }
 }
@@ -129,10 +143,7 @@ fn open_sandbox_socket(entry: &SandboxEntry, port: u16) -> io::Result<std::fs::F
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a unix socket"));
     }
     if metadata.uid() != entry.uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "socket is not owned by this sandbox",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socket is not owned by this sandbox"));
     }
     Ok(socket)
 }
@@ -187,7 +198,7 @@ fn connect_backend(sandbox: Option<&Arc<SandboxEntry>>, port: u16) -> io::Result
 
 /// Build the request head to send to the backend: the request line (with the
 /// `/v1/.../proxy/<port>` prefix stripped) plus the forwarded headers.
-fn build_head(request: &Request, forward_path: &str) -> Vec<u8> {
+fn build_head(request: &Request, forward_path: &str, upgrade: bool) -> Vec<u8> {
     let mut head = Vec::with_capacity(256);
     let target = if request.raw_query.is_empty() {
         forward_path.to_string()
@@ -197,11 +208,19 @@ fn build_head(request: &Request, forward_path: &str) -> Vec<u8> {
     head.extend_from_slice(format!("{} {} HTTP/1.1\r\n", request.method, target).as_bytes());
     for (name, value) in &request.headers {
         // Drop auth headers for this hop; everything else (Host, Upgrade,
-        // Connection, Sec-WebSocket-*, Content-Length, ...) is forwarded verbatim.
+        // Sec-WebSocket-*, Content-Length, ...) is forwarded verbatim.
         if matches!(name.as_str(), "x-sandbox-token" | "authorization") {
             continue;
         }
+        // A plain request gets exactly one response: the backend must close after it.
+        // `Expect: 100-continue` is dropped too: the body is sent without waiting.
+        if !upgrade && matches!(name.as_str(), "connection" | "keep-alive" | "expect" | "upgrade") {
+            continue;
+        }
         head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    if !upgrade {
+        head.extend_from_slice(b"connection: close\r\n");
     }
     head.extend_from_slice(b"\r\n");
     head
@@ -225,11 +244,34 @@ pub fn handle_proxy(
     };
 
     // From here on we own the raw socket: no more ResponseWriter framing.
-    let head = build_head(request, &forward_path);
+    // An upgrade with a body (h2c clients offer one on every POST) is a plain request:
+    // a server may always ignore the offer, and the body has to be forwarded.
+    let upgrade = request.content_length == 0
+        && request.header("upgrade").is_some()
+        && request.header("connection").is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
+    let head = build_head(request, &forward_path, upgrade);
     let mut backend_wr = backend.try_clone()?;
-    let mut backend_rd = backend;
-    let mut outer_rd = reader.get_ref().try_clone()?;
+    let mut backend_rd = BufReader::new(backend);
     let mut outer_wr = resp.hijack()?;
+    backend_wr.write_all(&head)?;
+    backend_wr.flush()?;
+    if !upgrade {
+        return relay_one_request(request, None, backend_wr, backend_rd, reader, outer_wr);
+    }
+
+    // Splice only once the backend has switched protocols. Any other answer gets the
+    // plain-request treatment: one response, `Connection: close`, then close. A splice
+    // after a normal response would hand the client's later requests to the backend.
+    backend_rd.get_ref().set_read_timeout(Some(BODY_TIMEOUT));
+    let response_head = read_response_head(&mut backend_rd)?;
+    if status_code(&response_head) != Some(101) {
+        backend_rd.get_ref().set_read_timeout(None);
+        return relay_one_request(request, Some(response_head), backend_wr, backend_rd, reader, outer_wr);
+    }
+    backend_rd.get_ref().set_read_timeout(None);
+    outer_wr.write_all(&response_head)?;
+
+    let mut outer_rd = reader.get_ref().try_clone()?;
     // Clear the pre-auth deadlines now the connection is an established tunnel.
     // A WebSocket is legitimately idle for long stretches, and the request-head
     // timeout that protects the front door would tear it down. Concurrency is
@@ -237,11 +279,10 @@ pub fn handle_proxy(
     let _ = outer_rd.set_read_timeout(None);
     let _ = outer_wr.set_write_timeout(None);
 
-    // Anything BufReader prefetched past the request head is the start of the body /
-    // first client frames — forward it before we start copying from the raw socket.
+    // Anything BufReader prefetched past the request head is the first client frames:
+    // forward it before we start copying from the raw socket.
     let leftover = reader.buffer().to_vec();
     let leftover_len = leftover.len();
-    backend_wr.write_all(&head)?;
     backend_wr.write_all(&leftover)?;
     backend_wr.flush()?;
     reader.consume(leftover_len);
@@ -254,13 +295,145 @@ pub fn handle_proxy(
         let _ = outer_rd.shutdown(Shutdown::Read);
     });
 
-    // backend → client (response head, then the response/frame stream)
+    // backend → client (the frame stream, starting with anything already buffered)
     let _ = io::copy(&mut backend_rd, &mut outer_wr);
     // Backend closed: tear down the other direction so the pump thread unblocks.
-    backend_rd.shutdown(Shutdown::Both);
+    backend_rd.get_ref().shutdown(Shutdown::Both);
     let _ = outer_wr.shutdown(Shutdown::Both);
     let _ = pump.join();
     Ok(())
+}
+
+/// Finish one plain request whose head was already sent to the backend: forward its
+/// `Content-Length` body and relay its response with `Connection: close`, then close
+/// both connections. `response_head` is the response's first head, when already read.
+///
+/// Both directions run at once: a backend may answer before it has read the whole body
+/// (an early 413), or stream its answer while reading. Bytes the client sends after this
+/// request's body (a pipelined or reused-connection request) never reach the backend.
+fn relay_one_request(
+    request: &Request,
+    response_head: Option<Vec<u8>>,
+    mut backend_wr: Backend,
+    mut backend_rd: BufReader<Backend>,
+    reader: &mut BufReader<TcpStream>,
+    mut outer_wr: TcpStream,
+) -> io::Result<()> {
+    let (body_pending, body_done) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let sent = io::copy(&mut reader.by_ref().take(request.content_length), &mut backend_wr);
+            drop(body_pending);
+            if sent.is_ok_and(|n| n == request.content_length) {
+                // Then only watch for the client leaving, discarding what it sends, so
+                // that a backend that is slow to answer does not hold the connection.
+                let _ = reader.get_ref().set_read_timeout(None);
+                let _ = io::copy(reader, &mut io::sink());
+            }
+            backend_wr.shutdown(Shutdown::Write);
+        });
+        let result = relay_response(request, response_head, &mut backend_rd, &mut outer_wr);
+        // The client has its whole response, but a backend that answered early may still
+        // be reading the body: let it finish, within a bound.
+        let _ = outer_wr.shutdown(Shutdown::Write);
+        let _ = body_done.recv_timeout(BODY_TIMEOUT);
+        // Unblocks the thread above, whichever side it waits on.
+        backend_rd.get_ref().shutdown(Shutdown::Both);
+        let _ = outer_wr.shutdown(Shutdown::Both);
+        result
+    })
+}
+
+/// Relay one response, telling the client that the connection ends with it, whatever the
+/// backend says, so it does not send another request we would never read.
+fn relay_response(
+    request: &Request,
+    head: Option<Vec<u8>>,
+    backend: &mut BufReader<Backend>,
+    client: &mut TcpStream,
+) -> io::Result<()> {
+    let mut head = match head {
+        Some(head) => head,
+        None => read_response_head(backend)?,
+    };
+    // Interim responses (`103 Early Hints`) come before the real one.
+    while matches!(status_code(&head), Some(100 | 102..=199)) {
+        client.write_all(&head)?;
+        head = read_response_head(backend)?;
+    }
+    client.write_all(&close_response_head(&head))?;
+    // Stop at the end of the response when its head tells where that is: a backend may
+    // keep its connection open. Otherwise, relay until it closes or the client leaves.
+    let length = match status_code(&head) {
+        Some(204 | 304) => Some(0),
+        _ if request.method == "HEAD" => Some(0),
+        _ => content_length(&head),
+    };
+    match length {
+        Some(n) => io::copy(&mut backend.take(n), client)?,
+        None => io::copy(backend, client)?,
+    };
+    Ok(())
+}
+
+/// Largest response head we relay: status line plus headers.
+const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+
+/// Read a response head (status line and headers, up to the blank line) from the backend.
+fn read_response_head(rd: &mut BufReader<Backend>) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    loop {
+        if rd.by_ref().take(MAX_RESPONSE_HEAD as u64).read_until(b'\n', &mut head)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "backend closed before a response"));
+        }
+        if head.ends_with(b"\n\r\n") || head.ends_with(b"\n\n") {
+            return Ok(head);
+        }
+        if head.len() > MAX_RESPONSE_HEAD {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "response head too large"));
+        }
+    }
+}
+
+fn header_lines(head: &[u8]) -> impl Iterator<Item = &[u8]> {
+    head.split(|&b| b == b'\n').skip(1).map(|l| l.strip_suffix(b"\r").unwrap_or(l)).filter(|l| !l.is_empty())
+}
+
+fn header_value<'a>(line: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    line[..colon].trim_ascii().eq_ignore_ascii_case(name.as_bytes()).then(|| line[colon + 1..].trim_ascii())
+}
+
+fn status_code(head: &[u8]) -> Option<u16> {
+    let status_line = head.split(|&b| b == b'\n').next()?;
+    std::str::from_utf8(status_line).ok()?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The body length a response declares. `Transfer-Encoding` overrides `Content-Length`.
+fn content_length(head: &[u8]) -> Option<u64> {
+    if header_lines(head).any(|l| header_value(l, "transfer-encoding").is_some()) {
+        return None;
+    }
+    header_lines(head)
+        .find_map(|l| header_value(l, "content-length"))
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+}
+
+/// The response head with the backend's `Connection` / `Keep-Alive` replaced by `Connection: close`.
+fn close_response_head(head: &[u8]) -> Vec<u8> {
+    let status_line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let mut out = Vec::with_capacity(head.len() + 20);
+    out.extend_from_slice(status_line.strip_suffix(b"\r").unwrap_or(status_line));
+    out.extend_from_slice(b"\r\n");
+    for line in header_lines(head) {
+        if header_value(line, "connection").is_some() || header_value(line, "keep-alive").is_some() {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"connection: close\r\n\r\n");
+    out
 }
 
 #[cfg(test)]
@@ -301,6 +474,290 @@ mod tests {
             network: None,
             last_activity_ms: AtomicI64::new(0),
             idle_timeout_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_plain_request_is_proxied_alone_and_the_connection_closed() {
+        use std::io::BufWriter;
+        use std::net::TcpListener;
+
+        // Backend that would happily serve several requests on one keep-alive connection.
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut stream, _) = backend.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").unwrap();
+            // Anything else the proxy sends before we close would be a leaked request.
+            if let Ok(n) = stream.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8_lossy(&got).into_owned()
+        });
+
+        // Front door: one client connection carrying two requests back to back.
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "POST /v1/proxy/{port}/step HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{{}}\
+                     POST /v1/exec HTTP/1.1\r\nhost: x\r\nauthorization: Bearer secret\r\ncontent-length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap(); // returns only once the proxy closes
+            reply
+        });
+
+        let (stream, _) = front.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        let request = crate::http::read_request(&mut reader).unwrap().unwrap();
+        let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').skip(2).collect();
+        let mut resp = ResponseWriter::new(&mut writer, request.keep_alive);
+        handle_proxy(None, &segments, &request, &mut reader, &mut resp).unwrap();
+
+        let reply = client.join().unwrap();
+        let seen = seen.join().unwrap();
+        assert!(!seen.contains("secret") && !seen.contains("/v1/exec"), "a second request leaked: {seen:?}");
+        assert!(seen.ends_with("\r\n\r\n{}"), "backend got more than one request: {seen:?}");
+        assert!(seen.starts_with("POST /step HTTP/1.1\r\n"), "backend got {seen:?}");
+        assert!(seen.contains("connection: close\r\n"));
+        assert!(reply.ends_with("ok"), "client got {reply:?}");
+    }
+
+    /// Serve one front-door connection through `handle_proxy`, as the main loop would.
+    fn serve_one_front_connection(front: std::net::TcpListener) {
+        use std::io::BufWriter;
+        let (stream, _) = front.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = BufWriter::new(stream);
+        let request = crate::http::read_request(&mut reader).unwrap().unwrap();
+        let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').skip(2).collect();
+        let mut resp = ResponseWriter::new(&mut writer, request.keep_alive);
+        handle_proxy(None, &segments, &request, &mut reader, &mut resp).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_answered_without_101_is_not_spliced() {
+        use std::net::TcpListener;
+
+        // Backend that answers the upgrade with a normal keep-alive response.
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut stream, _) = backend.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok").unwrap();
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            String::from_utf8_lossy(&got).into_owned()
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "GET /v1/proxy/{port}/ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n\
+                     POST /v1/exec HTTP/1.1\r\nhost: x\r\nauthorization: Bearer secret\r\ncontent-length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap();
+            reply
+        });
+
+        serve_one_front_connection(front);
+        let reply = client.join().unwrap();
+        let seen = seen.join().unwrap();
+        assert!(!seen.contains("secret") && !seen.contains("/v1/exec"), "a second request leaked: {seen:?}");
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "client got {reply:?}");
+        assert!(reply.contains("connection: close\r\n") && !reply.contains("keep-alive"), "client got {reply:?}");
+        assert!(reply.ends_with("\r\n\r\nok"), "client got {reply:?}");
+    }
+
+    #[test]
+    fn an_upgrade_answered_with_101_is_spliced() {
+        use std::net::TcpListener;
+
+        // Backend that switches protocols, then echoes one frame.
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = backend.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = backend.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n")
+                .unwrap();
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n]).unwrap();
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = front.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "GET /v1/proxy/{port}/ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = c.read(&mut buf).unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            c.write_all(b"ping").unwrap();
+            let mut rest = String::new();
+            c.read_to_string(&mut rest).unwrap();
+            (String::from_utf8_lossy(&head).into_owned(), rest)
+        });
+
+        serve_one_front_connection(front);
+        let (head, rest) = client.join().unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"), "client got {head:?}");
+        assert_eq!(rest, "ping");
+    }
+
+    /// Send `request` (`PORT` is the backend's) through the proxy to a backend running
+    /// `serve`, and return the client's connection.
+    fn proxied(request: &str, serve: impl FnOnce(TcpStream) + Send + 'static) -> TcpStream {
+        use std::net::TcpListener;
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = backend.local_addr().unwrap().port();
+        std::thread::spawn(move || serve(backend.accept().unwrap().0));
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(front.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        std::thread::spawn(move || serve_one_front_connection(front));
+        client.write_all(request.replace("PORT", &port.to_string()).as_bytes()).unwrap();
+        client
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() > 0 {
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    fn read_all(mut stream: TcpStream) -> String {
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn the_backend_is_told_when_the_client_leaves() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = proxied("GET /v1/proxy/PORT/slow HTTP/1.1\r\nhost: x\r\n\r\n", move |mut stream| {
+            read_head(&mut stream);
+            tx.send(None).unwrap();
+            // Never answers: only the client leaving can end this read.
+            tx.send(Some(stream.read(&mut [0u8; 1]).unwrap())).unwrap();
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), None);
+        drop(client);
+        assert_eq!(rx.recv_timeout(timeout).expect("the backend connection is still held"), Some(0));
+    }
+
+    #[test]
+    fn a_response_sent_before_the_body_is_read_is_relayed() {
+        // The client never sends the body it announced, so the answer must not wait for it.
+        let request = "POST /v1/proxy/PORT/upload HTTP/1.1\r\nhost: x\r\ncontent-length: 1000000\r\n\r\n";
+        let client = proxied(request, |mut stream| {
+            read_head(&mut stream);
+            stream.write_all(b"HTTP/1.1 413 Content Too Large\r\ncontent-length: 3\r\n\r\nbig").unwrap();
+            let _ = stream.read(&mut [0u8; 1]);
+        });
+        let reply = read_all(client);
+        assert!(reply.starts_with("HTTP/1.1 413 ") && reply.ends_with("\r\n\r\nbig"), "client got {reply:?}");
+    }
+
+    #[test]
+    fn a_backend_that_answers_first_still_gets_the_whole_body() {
+        const BODY: usize = 4 * 1024 * 1024;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = format!("POST /v1/proxy/PORT/x HTTP/1.1\r\nhost: x\r\ncontent-length: {BODY}\r\n\r\n");
+        let mut client = proxied(&request, move |mut stream| {
+            read_head(&mut stream);
+            stream.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\n\r\nok").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            tx.send(io::copy(&mut stream.take(BODY as u64), &mut io::sink()).unwrap()).unwrap();
+        });
+        client.write_all(&vec![b'a'; BODY]).unwrap();
+        assert!(read_all(client).ends_with("\r\n\r\nok"));
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), BODY as u64);
+    }
+
+    #[test]
+    fn an_upgrade_offer_with_a_body_is_a_plain_request() {
+        let request = "POST /v1/proxy/PORT/step HTTP/1.1\r\nhost: x\r\nconnection: Upgrade, HTTP2-Settings\r\n\
+                       upgrade: h2c\r\ncontent-length: 4\r\n\r\nping";
+        let client = proxied(request, |mut stream| {
+            let head = read_head(&mut stream);
+            assert!(!head.contains("upgrade"), "backend got {head:?}");
+            let mut body = [0u8; 4];
+            stream.read_exact(&mut body).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n").unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let reply = read_all(client);
+        assert!(reply.ends_with("\r\n\r\nping"), "client got {reply:?}");
+    }
+
+    #[test]
+    fn a_response_ends_where_its_head_says_even_if_the_backend_stays_open() {
+        for (method, response, end) in [
+            ("GET", "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", "\r\n\r\nok"),
+            ("GET", "HTTP/1.1 204 No Content\r\n\r\n", "\r\n\r\n"),
+            ("HEAD", "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", "\r\n\r\n"),
+            ("GET", "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", "\r\n\r\nok"),
+        ] {
+            let request = format!("{method} /v1/proxy/PORT/x HTTP/1.1\r\nhost: x\r\n\r\n");
+            let client = proxied(&request, move |mut stream| {
+                read_head(&mut stream);
+                stream.write_all(response.as_bytes()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            });
+            let reply = read_all(client); // times out if the proxy waits for the backend
+            assert!(reply.ends_with(end) && reply.contains("connection: close"), "{response:?}: client got {reply:?}");
         }
     }
 
