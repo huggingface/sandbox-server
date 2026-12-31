@@ -1,0 +1,5 @@
+#!/bin/sh
+# sbx-server: only on the PATH of maintainer scripts. Debian's ucf clears its
+# environment, fakeroot's LD_PRELOAD included, before it checks for root.
+[ "$*" = -u ] && echo 0 && exit
+exec /usr/bin/id "$@"
