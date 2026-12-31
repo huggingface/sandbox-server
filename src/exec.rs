@@ -622,8 +622,21 @@ fn pump_background(proc: Arc<Proc>, rx: Receiver<Event>) {
 // ---------------------------------------------------------------------------
 
 /// Streams events from `rx` as NDJSON chunks until Exit, with keepalive pings.
-fn stream_events(state: &Arc<State>, rx: &Receiver<Event>, resp: &mut ResponseWriter) -> std::io::Result<()> {
+fn stream_events(
+    state: &Arc<State>,
+    rx: &Receiver<Event>,
+    resp: &mut ResponseWriter,
+    sandbox: Option<&crate::sandboxes::SandboxEntry>,
+) -> std::io::Result<()> {
     loop {
+        // A running foreground command is activity on its sandbox too. In host mode
+        // the sandbox's idle timer was only reset when a request arrived, so a
+        // `run()` longer than the sandbox idle timeout got the sandbox evicted as
+        // soon as no foreground command was left on the host (its own included),
+        // and the client's next call failed with 403.
+        if let Some(sandbox) = sandbox {
+            sandbox.mark_active();
+        }
         match rx.recv_timeout(PING_INTERVAL) {
             Ok(event) => {
                 let is_exit = matches!(event, Event::Exit(_));
@@ -661,7 +674,7 @@ pub fn handle_exec(
     };
     spec.network = sandbox.as_ref().map_or_else(|| state.network.clone(), |s| s.network.clone());
     spec.user = state.user.clone();
-    spec.sandbox = sandbox;
+    spec.sandbox = sandbox.clone();
 
     if spec.background {
         return match start_background(state, &spec) {
@@ -689,7 +702,13 @@ pub fn handle_exec(
     wait_detached(command, started_at, spec.timeout_secs, tx);
     resp.start_stream(200, "application/x-ndjson")?;
     resp.chunk(format!("{}\n", serde_json::json!({"event": "start", "pid": pid})).as_bytes())?;
-    stream_events(state, &rx, resp)
+    let streamed = stream_events(state, &rx, resp, sandbox.as_deref());
+    // The command's end counts as activity: the client gets a full idle window for
+    // its next request, however long the command ran.
+    if let Some(sandbox) = &sandbox {
+        sandbox.mark_active();
+    }
+    streamed
 }
 
 /// Spawn `spec` as a background process, register it, and return the registry entry.
@@ -799,6 +818,56 @@ fn wait_detached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A foreground command must keep its pooled sandbox alive while it streams and
+    /// leave a full idle window after it ends. The sandbox's idle timer used to be
+    /// reset only by request arrivals, so a `run()` outlasting the idle timeout had
+    /// its sandbox evicted at the end and the client's next call got a 403.
+    #[test]
+    fn a_foreground_command_keeps_its_sandbox_active() {
+        use std::io::BufWriter;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let state = Arc::new(State {
+            auth: crate::Auth::Required("host-management-token".to_string()),
+            started_at_ms: now_ms(),
+            last_activity_ms: AtomicI64::new(0),
+            procs: ProcRegistry::default(),
+            sandboxes: crate::sandboxes::SandboxRegistry::new(4, true),
+            host_mode: true,
+            network: None,
+            user: None,
+        });
+        let sandbox = crate::sandboxes::SandboxEntry {
+            id: "test".to_string(),
+            uid: unsafe { libc::geteuid() },
+            home: "/nonexistent".to_string(),
+            created_at_ms: 0,
+            env: HashMap::new(),
+            max_procs: 16,
+            max_mem_mb: 16,
+            token: "sandbox-capability-token".to_string(),
+            confinement: crate::sandboxes::Confinement::UidOnly,
+            deleted: Mutex::new(false),
+            network: None,
+            last_activity_ms: AtomicI64::new(0), // last request long ago
+            idle_timeout_ms: 1,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut writer = BufWriter::new(listener.accept().unwrap().0);
+        let mut resp = ResponseWriter::new(&mut writer, false);
+        resp.start_stream(200, "application/x-ndjson").unwrap();
+
+        let (tx, rx) = mpsc::sync_channel::<Event>(4);
+        tx.send(Event::Stdout("still working".to_string())).unwrap();
+        tx.send(Event::Exit(ExitInfo { exit_code: Some(0), signal: None, timed_out: false, duration_ms: 1 })).unwrap();
+        let before = now_ms();
+        stream_events(&state, &rx, &mut resp, Some(&sandbox)).unwrap();
+
+        assert!(sandbox.last_activity_ms.load(Ordering::Relaxed) >= before);
+    }
 
     /// The client sent an OS pid where the server expects its own opaque id, and
     /// the server answered 200 either way -- so a `kill()` that did nothing
