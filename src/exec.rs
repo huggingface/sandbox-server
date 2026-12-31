@@ -629,11 +629,8 @@ fn stream_events(
     sandbox: Option<&crate::sandboxes::SandboxEntry>,
 ) -> std::io::Result<()> {
     loop {
-        // A running foreground command is activity on its sandbox too. In host mode
-        // the sandbox's idle timer was only reset when a request arrived, so a
-        // `run()` longer than the sandbox idle timeout got the sandbox evicted as
-        // soon as no foreground command was left on the host (its own included),
-        // and the client's next call failed with 403.
+        // A running foreground command is activity on its sandbox too, so its idle
+        // timer does not depend on the host-wide `active_ops` gate alone.
         if let Some(sandbox) = sandbox {
             sandbox.mark_active();
         }
@@ -702,10 +699,23 @@ pub fn handle_exec(
     wait_detached(command, started_at, spec.timeout_secs, tx);
     resp.start_stream(200, "application/x-ndjson")?;
     resp.chunk(format!("{}\n", serde_json::json!({"event": "start", "pid": pid})).as_bytes())?;
-    let streamed = stream_events(state, &rx, resp, sandbox.as_deref());
-    // The command's end counts as activity: the client gets a full idle window for
-    // its next request, however long the command ran.
-    if let Some(sandbox) = &sandbox {
+    stream_foreground(state, &rx, resp, sandbox.as_deref())
+}
+
+/// Streams a foreground command, then counts its end as activity on its sandbox.
+/// In host mode the sandbox's idle timer was only reset when a request arrived, so
+/// a `run()` longer than the sandbox idle timeout left it looking idle, the watchdog
+/// evicted it as soon as no foreground command was left on the host, and the
+/// client's next call failed with 403. Marking it here, before the caller's op
+/// guard drops, gives the client a full idle window for its next request.
+fn stream_foreground(
+    state: &Arc<State>,
+    rx: &Receiver<Event>,
+    resp: &mut ResponseWriter,
+    sandbox: Option<&crate::sandboxes::SandboxEntry>,
+) -> std::io::Result<()> {
+    let streamed = stream_events(state, rx, resp, sandbox);
+    if let Some(sandbox) = sandbox {
         sandbox.mark_active();
     }
     streamed
@@ -860,13 +870,20 @@ mod tests {
         let mut resp = ResponseWriter::new(&mut writer, false);
         resp.start_stream(200, "application/x-ndjson").unwrap();
 
+        // The command ends a while after the stream starts: only marking at its end
+        // (not just while it streams) leaves the timer at or after the exit.
         let (tx, rx) = mpsc::sync_channel::<Event>(4);
-        tx.send(Event::Stdout("still working".to_string())).unwrap();
-        tx.send(Event::Exit(ExitInfo { exit_code: Some(0), signal: None, timed_out: false, duration_ms: 1 })).unwrap();
-        let before = now_ms();
-        stream_events(&state, &rx, &mut resp, Some(&sandbox)).unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let exited_at = now_ms();
+            tx.send(Event::Exit(ExitInfo { exit_code: Some(0), signal: None, timed_out: false, duration_ms: 50 }))
+                .unwrap();
+            exited_at
+        });
+        stream_foreground(&state, &rx, &mut resp, Some(&sandbox)).unwrap();
+        let exited_at = sender.join().unwrap();
 
-        assert!(sandbox.last_activity_ms.load(Ordering::Relaxed) >= before);
+        assert!(sandbox.last_activity_ms.load(Ordering::Relaxed) >= exited_at);
     }
 
     /// The client sent an OS pid where the server expects its own opaque id, and

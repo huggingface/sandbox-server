@@ -396,7 +396,7 @@ impl SandboxRegistry {
     /// Record activity on a sandbox (resets its idle timer).
     pub fn touch(&self, id: &str) {
         if let Some(entry) = self.map.lock().unwrap().get(id) {
-            entry.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+            entry.mark_active();
         }
     }
 
