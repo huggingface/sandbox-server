@@ -78,7 +78,8 @@ pub struct SandboxEntry {
     pub confinement: Confinement,
     /// Serializes process creation against teardown.
     pub deleted: Mutex<bool>,
-    /// Last time a request targeted this sandbox; drives idle eviction.
+    /// Last time a request targeted this sandbox or one of its foreground commands
+    /// streamed or ended; drives idle eviction.
     pub last_activity_ms: AtomicI64,
     /// Evict the sandbox after this many ms with no activity (0 = never).
     pub idle_timeout_ms: i64,
@@ -107,6 +108,13 @@ impl Confinement {
             Confinement::Landlock(_) => "landlock",
             Confinement::UidOnly => "uid-only",
         }
+    }
+}
+
+impl SandboxEntry {
+    /// Record activity on this sandbox (resets its idle timer).
+    pub fn mark_active(&self) {
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
     }
 }
 
@@ -388,7 +396,7 @@ impl SandboxRegistry {
     /// Record activity on a sandbox (resets its idle timer).
     pub fn touch(&self, id: &str) {
         if let Some(entry) = self.map.lock().unwrap().get(id) {
-            entry.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+            entry.mark_active();
         }
     }
 

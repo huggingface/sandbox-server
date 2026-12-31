@@ -40,6 +40,8 @@ ABI-6 abstract-socket scoping).
 - **Keepalive pings** every 15s on all streams so proxies never kill idle connections.
 - **Idle watchdog**: exits when no request arrives and no process runs for
   `SBX_IDLE_TIMEOUT` seconds — abandoned sandboxes stop billing.
+  In host mode each sandbox also has its own idle timeout, reset by requests to it and by
+  the output and the end of its foreground commands.
 
 ## HTTP API
 
